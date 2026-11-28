@@ -79,6 +79,18 @@ python opcua_tester.py shell
   - 大多数 PLC 首次被拒绝后会把证书放进"被拒绝/隔离"列表，在 PLC 端点一下信任即可，再连接一次
 - 临时用不加密：`--policy None`（模式自动变为 None）；只签名不加密：`--mode Sign`
 - 使用已有证书：配置 `security.certificate` / `security.private_key`，或用 `--cert` / `--key`
+
+生成 / 查看客户端证书（不连接 PLC）：
+
+```bash
+python opcua_tester.py cert                       # 不存在则生成, 然后显示证书信息与指纹
+python opcua_tester.py cert --pem                 # 另外导出 PEM 格式 (certs/client_cert.pem)
+python opcua_tester.py cert --new --days 3650 --ip 192.168.1.100 --dns mypc   # 按参数重新生成
+python opcua_tester.py cert --new-key             # 连私钥一起重新生成
+```
+
+证书里的 ApplicationUri 来自 `connection.application_uri`，改了这个配置之后要用 `cert --new` 重新生成。
+重新生成后，PLC 端要重新信任新证书。默认参数（CN、组织、国家、有效期）在 `security.cert_*` 中配置。
 - 用 `info` 命令可以查看 PLC 实际开放了哪些 安全策略/模式 组合
 
 ### 密码输入

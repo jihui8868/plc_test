@@ -20,6 +20,11 @@ security:
   certificate: "certs/client_cert.der"
   private_key: "certs/client_key.pem"
   auto_generate_cert: true
+  # 生成证书时使用的参数 (cert 命令 / 自动生成)
+  cert_common_name: "PLC OPC UA Tester"
+  cert_organization: "plc-test"
+  cert_country: "CN"
+  cert_days: 3650          # 有效期(天)
   server_certificate: ""   # 可选, 服务器证书
 
 auth:

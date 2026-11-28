@@ -117,7 +117,7 @@ def apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
 
 def prompt_password(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
     """配置了用户名但没有密码 (或指定 -P) 时, 交互输入密码, 输入内容不回显."""
-    if args.command == "info":  # 不登录, 无需密码
+    if args.command in ("info", "cert"):  # 不登录, 无需密码
         return
     auth = cfg["auth"]
     user = auth.get("username")
@@ -147,30 +147,107 @@ SECURITY_POLICIES = ("None", "Basic128Rsa15", "Basic256", "Basic256Sha256",
 SECURITY_MODES = ("None", "Sign", "SignAndEncrypt")
 
 
-async def ensure_client_certificate(cfg: Dict[str, Any]) -> None:
-    """证书/私钥不存在时自动生成自签名证书 (ApplicationUri 写入 SAN, 与客户端一致)."""
-    import socket
-
-    from asyncua.crypto.cert_gen import setup_self_signed_certificate
-    from cryptography.x509.oid import ExtendedKeyUsageOID
-
+def _cert_paths(cfg: Dict[str, Any]) -> "tuple[Path, Path]":
     sec = cfg["security"]
     cert = Path(sec.get("certificate") or "certs/client_cert.der")
     key = Path(sec.get("private_key") or "certs/client_key.pem")
     sec["certificate"], sec["private_key"] = str(cert), str(key)
-    if cert.is_file() and key.is_file():
-        return
-    if not sec.get("auto_generate_cert", True):
-        raise SystemExit(f"客户端证书或私钥不存在: {cert} / {key}")
+    return cert, key
+
+
+def generate_client_certificate(cfg: Dict[str, Any], *, days: Optional[int] = None,
+                                common_name: Optional[str] = None,
+                                extra_dns: Optional[List[str]] = None,
+                                extra_ip: Optional[List[str]] = None,
+                                new_key: bool = False) -> None:
+    """生成自签名客户端证书 (DER) 和私钥 (PEM); 已有私钥时默认复用."""
+    import ipaddress
+    import socket
+
+    from asyncua.crypto.cert_gen import (dump_private_key_as_pem, generate_private_key,
+                                         generate_self_signed_app_certificate)
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding, load_pem_private_key
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+
+    sec = cfg["security"]
+    cert, key = _cert_paths(cfg)
     cert.parent.mkdir(parents=True, exist_ok=True)
     key.parent.mkdir(parents=True, exist_ok=True)
+
+    if key.is_file() and not new_key:
+        pkey = load_pem_private_key(key.read_bytes(), password=None)
+    else:
+        pkey = generate_private_key()
+        key.write_bytes(dump_private_key_as_pem(pkey))
+        key.chmod(0o600)
+
+    app_uri = cfg["connection"]["application_uri"]
     host = socket.gethostname()
-    await setup_self_signed_certificate(
-        key, cert, cfg["connection"]["application_uri"], host,
-        [ExtendedKeyUsageOID.CLIENT_AUTH],
-        {"commonName": "PLC OPC UA Tester", "organizationName": "plc-test", "countryName": "CN"},
+    sans: List[x509.GeneralName] = [x509.UniformResourceIdentifier(app_uri), x509.DNSName(host)]
+    sans += [x509.DNSName(d) for d in (extra_dns or [])]
+    sans += [x509.IPAddress(ipaddress.ip_address(i)) for i in (extra_ip or [])]
+    subject = {k: v for k, v in {
+        "organizationName": sec.get("cert_organization", "plc-test"),
+        "countryName": sec.get("cert_country", "CN"),
+    }.items() if v}
+    certificate = generate_self_signed_app_certificate(
+        pkey, common_name or sec.get("cert_common_name") or "PLC OPC UA Tester", subject, sans,
+        [ExtendedKeyUsageOID.CLIENT_AUTH], days=int(days or sec.get("cert_days") or 3650),
     )
-    log.warning("已生成自签名客户端证书 %s (私钥 %s), 首次连接需在 PLC 端信任该证书", cert, key)
+    cert.write_bytes(certificate.public_bytes(Encoding.DER))
+    log.warning("已生成自签名客户端证书 %s (私钥 %s), 需在 PLC 端信任该证书", cert, key)
+
+
+def show_client_certificate(cfg: Dict[str, Any], export_pem: bool = False) -> None:
+    from datetime import timezone
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.serialization import Encoding
+
+    cert, key = _cert_paths(cfg)
+    c = x509.load_der_x509_certificate(cert.read_bytes())
+    try:
+        san = c.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        uris = san.get_values_for_type(x509.UniformResourceIdentifier)
+        dns = san.get_values_for_type(x509.DNSName)
+        ips = [str(i) for i in san.get_values_for_type(x509.IPAddress)]
+    except x509.ExtensionNotFound:
+        uris, dns, ips = [], [], []
+    app_uri = cfg["connection"]["application_uri"]
+    now = datetime.now(timezone.utc)
+    nb, na = c.not_valid_before_utc, c.not_valid_after_utc
+    status = "有效" if nb <= now <= na else "已过期/未生效"
+
+    def thumb(alg: hashes.HashAlgorithm) -> str:
+        return c.fingerprint(alg).hex(":").upper()
+
+    print(f"\n证书文件:     {cert.resolve()}")
+    print(f"私钥文件:     {key.resolve()}")
+    print(f"主题:         {c.subject.rfc4514_string()}")
+    print(f"ApplicationUri: {', '.join(uris) or '-'}"
+          + ("" if app_uri in uris else f"   ⚠ 与配置 {app_uri} 不一致, 连接会被拒绝, 请用 cert --new 重新生成"))
+    print(f"DNS / IP:     {', '.join(dns + ips) or '-'}")
+    print(f"有效期:       {nb.astimezone():%Y-%m-%d} ~ {na.astimezone():%Y-%m-%d}  ({status})")
+    print(f"序列号:       {c.serial_number:X}")
+    print(f"SHA1 指纹:    {thumb(hashes.SHA1())}")
+    print(f"SHA256 指纹:  {thumb(hashes.SHA256())}")
+    if export_pem:
+        pem = cert.with_suffix(".pem")
+        pem.write_bytes(c.public_bytes(Encoding.PEM))
+        print(f"已导出 PEM:   {pem.resolve()}")
+    print("\n将证书文件导入 PLC 的受信任客户端证书列表 (TIA Portal 可直接导入 .der, 部分 PLC 需要 .pem/.crt)")
+
+
+async def ensure_client_certificate(cfg: Dict[str, Any]) -> None:
+    """证书/私钥不存在时自动生成自签名证书."""
+    cert, key = _cert_paths(cfg)
+    if cert.is_file() and key.is_file():
+        return
+    if not cfg["security"].get("auto_generate_cert", True):
+        raise SystemExit(f"客户端证书或私钥不存在: {cert} / {key}, 可用 cert 命令生成")
+    generate_client_certificate(cfg)
 
 
 async def apply_security(client: Client, cfg: Dict[str, Any]) -> str:
@@ -692,12 +769,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp.add_parser("info", help="查看服务器端点/安全策略 (无需登录)")
     sp.add_parser("diagnose", aliases=["diag"], help="逐步诊断连接问题")
+
+    ce = sp.add_parser("cert", help="生成/查看客户端证书 (不连接 PLC)")
+    ce.add_argument("--new", action="store_true", help="重新生成证书 (已存在也覆盖, 需在 PLC 端重新信任)")
+    ce.add_argument("--new-key", action="store_true", help="同时重新生成私钥 (隐含 --new)")
+    ce.add_argument("--days", type=int, help="有效期天数 (默认 security.cert_days 或 3650)")
+    ce.add_argument("--cn", help="证书 CommonName (默认 PLC OPC UA Tester)")
+    ce.add_argument("--dns", action="append", default=[], help="额外的 DNS 名称, 可重复")
+    ce.add_argument("--ip", action="append", default=[], help="额外的 IP 地址, 可重复")
+    ce.add_argument("--pem", action="store_true", help="另外导出一份 PEM 格式证书")
     sp.add_parser("status", help="查看服务器状态与命名空间")
     sp.add_parser("shell", help="交互模式")
     return p
 
 
 async def run(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    if args.command == "cert":
+        cert, key = _cert_paths(cfg)
+        exists = cert.is_file() and key.is_file()
+        if args.new or args.new_key or not exists:
+            if exists:
+                log.warning("将覆盖已有证书 %s, PLC 端需要重新信任新证书", cert)
+            generate_client_certificate(cfg, days=args.days, common_name=args.cn,
+                                        extra_dns=args.dns, extra_ip=args.ip,
+                                        new_key=args.new_key)
+        elif args.days or args.cn or args.dns or args.ip:
+            print("证书已存在, 如需按新参数生成请加 --new")
+        show_client_certificate(cfg, export_pem=args.pem)
+        return 0
+
     tester = OpcUaTester(cfg)
     if args.command == "info":
         await tester.info()
