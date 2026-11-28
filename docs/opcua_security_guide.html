@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Python OPC UA 安全策略：原理与手工配置手册</title>
+<style>
+  /* ===== 基础配色：自动适配浅色 / 深色模式 ===== */
+  :root {
+    --bg: #fbfbfa; --fg: #1f2328; --muted: #59636e; --line: #d8dee4;
+    --card: #ffffff; --code-bg: #f3f4f6; --accent: #0b6bcb; --accent-soft: #e7f1fb;
+    --ok: #1a7f37; --ok-soft: #e6f4ea; --warn: #9a6700; --warn-soft: #fff6dc;
+    --bad: #cf222e; --bad-soft: #fdecee;
+    --c-comment: #6a737d; --c-key: #cf222e; --c-str: #0a3069; --c-fn: #8250df;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115; --fg: #e6e8eb; --muted: #9aa4ae; --line: #2d333b;
+      --card: #161a20; --code-bg: #1c2128; --accent: #58a6ff; --accent-soft: #14263b;
+      --ok: #3fb950; --ok-soft: #12261a; --warn: #d29922; --warn-soft: #2b2310;
+      --bad: #f85149; --bad-soft: #2d1416;
+      --c-comment: #8b949e; --c-key: #ff7b72; --c-str: #a5d6ff; --c-fn: #d2a8ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.75 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  }
+  .layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); max-width: 1200px; margin: 0 auto; }
+  nav.toc {
+    position: sticky; top: 0; height: 100vh; overflow-y: auto; padding: 32px 20px;
+    border-right: 1px solid var(--line); font-size: 14px;
+  }
+  nav.toc h2 { font-size: 13px; color: var(--muted); letter-spacing: .08em; margin: 0 0 12px; }
+  nav.toc a { display: block; color: var(--fg); text-decoration: none; padding: 3px 0; }
+  nav.toc a:hover { color: var(--accent); }
+  nav.toc a.sub { padding-left: 14px; color: var(--muted); }
+  main { padding: 40px 48px 120px; max-width: 900px; }
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; }
+    nav.toc { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+    main { padding: 24px 18px 80px; }
+  }
+  h1 { font-size: 30px; line-height: 1.3; margin: 0 0 8px; }
+  h2 { font-size: 23px; margin: 56px 0 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  h3 { font-size: 18px; margin: 32px 0 8px; }
+  p, li { max-width: 72ch; }
+  a { color: var(--accent); }
+  .subtitle { color: var(--muted); margin: 0 0 24px; }
+  code {
+    font: 0.9em/1.5 "SF Mono", Menlo, Consolas, monospace;
+    background: var(--code-bg); padding: 1px 5px; border-radius: 4px;
+  }
+  pre {
+    background: var(--code-bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: 14px 16px; overflow-x: auto; font-size: 13.5px; line-height: 1.6;
+  }
+  pre code { background: none; padding: 0; font-size: inherit; }
+  .c { color: var(--c-comment); font-style: italic; }   /* 注释 */
+  .k { color: var(--c-key); }                           /* 关键字 */
+  .s { color: var(--c-str); }                           /* 字符串 */
+  .f { color: var(--c-fn); }                            /* 函数名 */
+  .file { font-size: 13px; color: var(--muted); margin: 18px 0 -8px; font-family: Menlo, monospace; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0 20px; font-size: 14.5px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--code-bg); font-weight: 600; }
+  .note, .tip, .warn, .bad {
+    border-left: 4px solid; border-radius: 6px; padding: 10px 14px; margin: 16px 0;
+  }
+  .note { border-color: var(--accent); background: var(--accent-soft); }
+  .tip  { border-color: var(--ok);     background: var(--ok-soft); }
+  .warn { border-color: var(--warn);   background: var(--warn-soft); }
+  .bad  { border-color: var(--bad);    background: var(--bad-soft); }
+  .note b:first-child, .tip b:first-child, .warn b:first-child, .bad b:first-child { margin-right: 4px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin: 16px 0; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  @media (max-width: 700px) { .grid3 { grid-template-columns: 1fr; } }
+  .layer { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--card); }
+  .layer h4 { margin: 0 0 4px; font-size: 15px; }
+  .layer p { margin: 0; font-size: 14px; color: var(--muted); }
+  .tag { display: inline-block; font-size: 12px; padding: 0 8px; border-radius: 99px; margin-right: 4px; }
+  .tag.ok { background: var(--ok-soft); color: var(--ok); }
+  .tag.warn { background: var(--warn-soft); color: var(--warn); }
+  .tag.bad { background: var(--bad-soft); color: var(--bad); }
+  ol.steps > li { margin-bottom: 6px; }
+  svg text { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .diagram { width: 100%; height: auto; margin: 8px 0 16px; }
+  .checklist li { list-style: none; }
+  .checklist li::before { content: "☐ "; color: var(--accent); }
+  footer { margin-top: 64px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="layout">
+
+<!-- ===================== 左侧目录 ===================== -->
+<nav class="toc">
+  <h2>目录</h2>
+  <a href="#intro">0. 写在前面</a>
+  <a href="#why">1. 为什么需要安全策略</a>
+  <a href="#layers">2. OPC UA 的三层安全</a>
+  <a href="#policy">3. 安全策略与安全模式</a>
+  <a href="#cert">4. 证书原理（重点）</a>
+  <a class="sub" href="#cert-key">4.1 公钥与私钥</a>
+  <a class="sub" href="#cert-x509">4.2 证书里有什么</a>
+  <a class="sub" href="#cert-trust">4.3 双向信任</a>
+  <a href="#flow">5. 一次加密连接的全过程</a>
+  <a href="#ops">6. 操作手册（一步一步）</a>
+  <a class="sub" href="#s1">第 1 步 安装环境</a>
+  <a class="sub" href="#s2">第 2 步 查看 PLC 端点</a>
+  <a class="sub" href="#s3">第 3 步 生成客户端证书</a>
+  <a class="sub" href="#s4">第 4 步 在 PLC 端信任证书</a>
+  <a class="sub" href="#s5">第 5 步 方法一：安全字符串</a>
+  <a class="sub" href="#s6">第 6 步 方法二：set_security</a>
+  <a class="sub" href="#s7">第 7 步 同步写法</a>
+  <a class="sub" href="#s8">第 8 步 用户名密码</a>
+  <a class="sub" href="#s9">进阶 校验服务器证书</a>
+  <a href="#errors">7. 常见错误与排查</a>
+  <a href="#checklist">8. 连接前检查清单</a>
+  <a href="#tool">9. 本项目工具对照</a>
+  <a href="#glossary">附录 术语表</a>
+</nav>
+
+<main>
+<h1>Python OPC UA 安全策略：原理与手工配置手册</h1>
+<p class="subtitle">适用于 <code>asyncua</code>（opcua-asyncio，本手册基于 2.1.0 验证）· 面向零基础读者 · 所有示例代码都带逐行注释</p>
+
+<!-- ===================== 0 ===================== -->
+<h2 id="intro">0. 写在前面</h2>
+<p>这份手册回答一个问题：<b>用 Python 连接 PLC 的 OPC UA 服务器时，怎样自己动手把"安全策略"配好</b>。</p>
+<p>阅读建议：</p>
+<ul>
+  <li>只想快点连上：直接看 <a href="#ops">第 6 章 操作手册</a>，照着做。</li>
+  <li>连接报错：先看 <a href="#errors">第 7 章 常见错误</a>，按错误名查表。</li>
+  <li>想真正弄明白：从第 1 章顺序读。第 4 章"证书原理"是理解一切的关键。</li>
+</ul>
+<div class="note"><b>关于库的名字：</b>Python 里有两个 OPC UA 库。老的叫 <code>opcua</code>（python-opcua），已经停止维护；新的叫 <code>asyncua</code>，是同一批作者写的，接口几乎一样。本手册使用 <code>asyncua</code>。老库里 <code>set_security_string()</code>、<code>set_user()</code> 等方法的用法与本手册相同。</div>
+<div class="tip"><b>示例怎么验证的：</b>第 6 章所有代码都在本项目自带的模拟 PLC（<code>sim_server.py</code>）上实际运行通过。你可以先用模拟 PLC 练手，熟悉后再连真实 PLC。</div>
+
+<!-- ===================== 1 ===================== -->
+<h2 id="why">1. 为什么需要安全策略</h2>
+<p>PLC 控制着真实的电机、阀门、加热器。如果谁都能连上去随便改变量，后果可能是设备损坏甚至人身伤害。网络上主要有三种风险：</p>
+<table>
+  <tr><th>风险</th><th>通俗比喻</th><th>OPC UA 用什么对付</th></tr>
+  <tr><td><b>窃听</b>：别人截获网络数据，看到你读写的值、你的密码</td><td>寄明信片，邮递员都能看到内容</td><td><b>加密</b>（Encrypt）</td></tr>
+  <tr><td><b>篡改</b>：别人在中途修改数据，比如把"速度=10"改成"速度=1000"</td><td>有人偷偷改了你的信</td><td><b>签名</b>（Sign）</td></tr>
+  <tr><td><b>冒充</b>：别人假装是合法的上位机，或者假装是 PLC</td><td>有人冒用你的名义寄信</td><td><b>证书</b>（Certificate）+ 用户认证</td></tr>
+</table>
+<p>"安全策略"就是一套事先约定好的规则：用什么算法签名、用什么算法加密、密钥多长。客户端（你的 Python 程序）和服务器（PLC）必须使用<b>同一套</b>规则，才能互相理解对方的数据。</p>
+
+<!-- ===================== 2 ===================== -->
+<h2 id="layers">2. OPC UA 的三层安全</h2>
+<p>OPC UA 的安全可以拆成三层，每一层解决一个问题。<b>很多连接失败，都是因为没分清是哪一层出了问题。</b></p>
+
+<svg class="diagram" viewBox="0 0 820 300" role="img" aria-label="OPC UA 三层安全示意图">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <g fill="none" stroke="currentColor" stroke-opacity=".35">
+    <rect x="10" y="20" width="170" height="260" rx="10"/>
+    <rect x="640" y="20" width="170" height="260" rx="10"/>
+  </g>
+  <g fill="currentColor" font-size="15" text-anchor="middle">
+    <text x="95" y="48" font-weight="600">Python 客户端</text>
+    <text x="725" y="48" font-weight="600">PLC (OPC UA 服务器)</text>
+  </g>
+  <!-- layer 1 -->
+  <rect x="200" y="70" width="420" height="56" rx="8" fill="#0b6bcb" fill-opacity=".12" stroke="#0b6bcb"/>
+  <text x="410" y="93" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">① 安全通道 Secure Channel</text>
+  <text x="410" y="113" text-anchor="middle" font-size="12.5" fill="currentColor" fill-opacity=".75">安全策略 + 安全模式 → 数据签名 / 加密</text>
+  <!-- layer 2 -->
+  <rect x="200" y="140" width="420" height="56" rx="8" fill="#1a7f37" fill-opacity=".12" stroke="#1a7f37"/>
+  <text x="410" y="163" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">② 应用认证（证书）</text>
+  <text x="410" y="183" text-anchor="middle" font-size="12.5" fill="currentColor" fill-opacity=".75">"这台电脑上的这个程序"是不是被信任的</text>
+  <!-- layer 3 -->
+  <rect x="200" y="210" width="420" height="56" rx="8" fill="#9a6700" fill-opacity=".12" stroke="#9a6700"/>
+  <text x="410" y="233" text-anchor="middle" font-size="14" font-weight="600" fill="currentColor">③ 用户认证</text>
+  <text x="410" y="253" text-anchor="middle" font-size="12.5" fill="currentColor" fill-opacity=".75">匿名 / 用户名+密码 / 用户证书 → 决定读写权限</text>
+  <g stroke="currentColor" stroke-opacity=".5" marker-end="url(#arr)" marker-start="url(#arr)" color="currentColor">
+    <line x1="182" y1="98" x2="198" y2="98"/><line x1="622" y1="98" x2="638" y2="98"/>
+    <line x1="182" y1="168" x2="198" y2="168"/><line x1="622" y1="168" x2="638" y2="168"/>
+    <line x1="182" y1="238" x2="198" y2="238"/><line x1="622" y1="238" x2="638" y2="238"/>
+  </g>
+</svg>
+
+<div class="grid3">
+  <div class="layer"><h4>① 安全通道</h4><p>像一条"加密隧道"。由<b>安全策略</b>（用什么算法）和<b>安全模式</b>（只签名，还是签名并加密）决定。</p></div>
+  <div class="layer"><h4>② 应用认证</h4><p>每个程序有一张"身份证"（证书）。PLC 只和它<b>信任</b>的证书建立隧道。</p></div>
+  <div class="layer"><h4>③ 用户认证</h4><p>隧道建好后，再登录具体的用户。不同用户可以有不同的读写权限。</p></div>
+</div>
+
+<div class="warn"><b>容易混淆：</b>"用户名密码"和"证书"不是二选一。用户名密码属于第 ③ 层，证书属于第 ② 层。<b>即使你用用户名密码登录，只要安全策略不是 None，客户端依然需要证书。</b></div>
+
+<!-- ===================== 3 ===================== -->
+<h2 id="policy">3. 安全策略与安全模式</h2>
+<h3>3.1 安全模式（Security Mode）——保护到什么程度</h3>
+<table>
+  <tr><th>模式</th><th>含义</th><th>效果</th><th>建议</th></tr>
+  <tr><td><code>None</code></td><td>不保护</td><td>数据明文传输，谁都能看、能改</td><td><span class="tag bad">仅限调试</span></td></tr>
+  <tr><td><code>Sign</code></td><td>只签名</td><td>数据能被看到，但<b>不能被篡改</b>（改了会被发现）</td><td><span class="tag warn">可用</span></td></tr>
+  <tr><td><code>SignAndEncrypt</code></td><td>签名并加密</td><td>既看不到，也改不了</td><td><span class="tag ok">推荐</span></td></tr>
+</table>
+
+<h3>3.2 安全策略（Security Policy）——用哪套算法</h3>
+<table>
+  <tr><th>策略名（Python 中的写法）</th><th>状态</th><th>说明</th></tr>
+  <tr><td><code>None</code></td><td><span class="tag bad">不安全</span></td><td>不使用任何算法，只能搭配模式 None</td></tr>
+  <tr><td><code>Basic128Rsa15</code></td><td><span class="tag bad">已废弃</span></td><td>算法太老（SHA-1），新 PLC 默认已禁用，不要使用</td></tr>
+  <tr><td><code>Basic256</code></td><td><span class="tag bad">已废弃</span></td><td>同样基于 SHA-1，不要使用</td></tr>
+  <tr><td><code>Basic256Sha256</code></td><td><span class="tag ok">推荐</span></td><td><b>兼容性最好</b>，几乎所有 PLC 都支持（西门子、倍福、CODESYS 等）</td></tr>
+  <tr><td><code>Aes128Sha256RsaOaep</code></td><td><span class="tag ok">推荐</span></td><td>较新，部分新固件支持</td></tr>
+  <tr><td><code>Aes256Sha256RsaPss</code></td><td><span class="tag ok">推荐</span></td><td>最新最强，支持的设备较少</td></tr>
+</table>
+<div class="tip"><b>小白选择：</b>不知道选什么，就用 <code>Basic256Sha256</code> + <code>SignAndEncrypt</code>。这也是本项目工具的默认配置。</div>
+<div class="note"><b>规则：</b>策略和模式要"成对"。策略为 <code>None</code> 时模式只能是 <code>None</code>；策略不是 <code>None</code> 时，模式只能是 <code>Sign</code> 或 <code>SignAndEncrypt</code>。另外，你选的组合必须是 PLC <b>开放了的</b>。查看方法见 <a href="#s2">第 2 步</a>。</div>
+
+<!-- ===================== 4 ===================== -->
+<h2 id="cert">4. 证书原理（重点）</h2>
+
+<h3 id="cert-key">4.1 公钥与私钥：一把锁，两把钥匙</h3>
+<p>证书技术基于"非对称加密"。每个程序生成一对钥匙：</p>
+<ul>
+  <li><b>私钥</b>（private key）：自己藏好，<b>绝不给任何人</b>。文件通常叫 <code>xxx_key.pem</code>。</li>
+  <li><b>公钥</b>（public key）：可以公开，放在证书里发给别人。</li>
+</ul>
+<p>它们有两个神奇的性质：</p>
+<table>
+  <tr><th>用途</th><th>怎么做</th><th>比喻</th></tr>
+  <tr><td><b>加密</b></td><td>别人用<b>你的公钥</b>加密 → 只有<b>你的私钥</b>能解开</td><td>你发给大家很多把"只能锁、不能开"的挂锁，别人锁好箱子寄给你，只有你的钥匙能开</td></tr>
+  <tr><td><b>签名</b></td><td>你用<b>你的私钥</b>签名 → 任何人用<b>你的公钥</b>验证</td><td>你的亲笔签名，别人对照你公开的签名样本就能确认是你签的</td></tr>
+</table>
+<div class="warn"><b>私钥泄露 = 身份被盗用。</b>不要把 <code>*_key.pem</code> 提交到 Git，不要发到聊天群。本项目已把 <code>certs/</code> 加入 <code>.gitignore</code>。</div>
+
+<h3 id="cert-x509">4.2 证书里有什么</h3>
+<p>证书（X.509 格式）就像一张身份证。它把"公钥"和"我是谁"绑定在一起，再加上签名防伪。OPC UA 关心下面这些字段：</p>
+<table>
+  <tr><th>字段</th><th>示例</th><th>作用</th></tr>
+  <tr><td>主题 Subject（CN 等）</td><td><code>CN=PLC OPC UA Tester, O=plc-test, C=CN</code></td><td>人看的名字，PLC 证书列表里显示的就是它</td></tr>
+  <tr><td><b>ApplicationUri</b>（在"使用者可选名称 SAN"里）</td><td><code>URI:urn:plc-test:opcua:client</code></td><td><b>最容易出错！</b>必须与代码里 <code>client.application_uri</code> <b>完全一致</b>，否则 PLC 拒绝连接</td></tr>
+  <tr><td>DNS / IP（也在 SAN 里）</td><td><code>DNS:my-pc</code></td><td>证书所属的主机名，客户端证书一般不严格检查</td></tr>
+  <tr><td>有效期</td><td>2026-11-28 ~ 2036-11-26</td><td>过期或未生效的证书会被拒绝。注意 <b>PLC 的系统时间</b>也要正确</td></tr>
+  <tr><td>用途 Key Usage / Extended Key Usage</td><td>clientAuth</td><td>说明这是"客户端用"的证书</td></tr>
+  <tr><td>公钥</td><td>RSA 2048 位</td><td>别人用它给你加密、验你的签名</td></tr>
+  <tr><td>指纹 Thumbprint</td><td><code>16:D7:29:...</code></td><td>证书的"摘要"。在 PLC 上信任证书时，用它核对是不是同一张证书</td></tr>
+</table>
+<p>文件格式：</p>
+<ul>
+  <li><code>.der</code>：二进制格式。OPC UA 最常用，西门子 TIA Portal 可以直接导入。</li>
+  <li><code>.pem</code> / <code>.crt</code>：文本格式，以 <code>-----BEGIN CERTIFICATE-----</code> 开头。内容和 DER 一样，只是编码不同，部分 PLC 要求用这种格式。</li>
+</ul>
+<p><b>自签名证书</b>：自己给自己签发的证书，没有第三方机构担保。工业现场最常用的就是这种，代价是需要<b>手工</b>在对方那里点"信任"。</p>
+
+<h3 id="cert-trust">4.3 双向信任：互相交换"身份证"</h3>
+<p>OPC UA 的证书认证是<b>双向</b>的：</p>
+
+<svg class="diagram" viewBox="0 0 820 210" role="img" aria-label="双向信任示意图">
+  <defs>
+    <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <rect x="20" y="40" width="230" height="130" rx="10" fill="none" stroke="currentColor" stroke-opacity=".4"/>
+  <rect x="570" y="40" width="230" height="130" rx="10" fill="none" stroke="currentColor" stroke-opacity=".4"/>
+  <g fill="currentColor" font-size="14" text-anchor="middle">
+    <text x="135" y="68" font-weight="600">Python 客户端</text>
+    <text x="135" y="98" font-size="12.5">持有：客户端证书 + 私钥</text>
+    <text x="135" y="122" font-size="12.5">信任列表：PLC 证书（可选）</text>
+    <text x="685" y="68" font-weight="600">PLC</text>
+    <text x="685" y="98" font-size="12.5">持有：服务器证书 + 私钥</text>
+    <text x="685" y="122" font-size="12.5">信任列表：<tspan font-weight="700">客户端证书（必须）</tspan></text>
+  </g>
+  <g stroke="currentColor" stroke-width="1.5" color="currentColor">
+    <line x1="255" y1="85" x2="565" y2="85" marker-end="url(#arr2)"/>
+    <line x1="565" y1="135" x2="255" y2="135" marker-end="url(#arr2)"/>
+  </g>
+  <g fill="currentColor" font-size="13" text-anchor="middle">
+    <text x="410" y="75">客户端证书 → PLC 判断：在信任列表里吗？</text>
+    <text x="410" y="158">PLC 证书 → 客户端判断：要不要信任？</text>
+  </g>
+</svg>
+
+<ul>
+  <li><b>PLC 信任客户端</b>：这一步<b>必须</b>做。把客户端证书加入 PLC 的"受信任客户端"列表，见 <a href="#s4">第 4 步</a>。</li>
+  <li><b>客户端信任 PLC</b>：asyncua <b>默认不校验</b>服务器证书，所以不做也能连。生产环境建议开启校验，防止有人冒充 PLC，见 <a href="#s9">进阶</a>。</li>
+</ul>
+
+<!-- ===================== 5 ===================== -->
+<h2 id="flow">5. 一次加密连接的全过程</h2>
+<p>调用 <code>await client.connect()</code> 时，程序内部依次完成下面这些步骤（本项目的 <code>diag</code> 命令就是按这个顺序逐步测试的）：</p>
+<table>
+  <tr><th>#</th><th>步骤</th><th>发生了什么</th><th>这一步失败的常见原因</th></tr>
+  <tr><td>1</td><td>TCP 连接</td><td>连到 PLC 的 IP 和端口（默认 4840）</td><td>IP 错误、网线、防火墙、PLC 未启用 OPC UA</td></tr>
+  <tr><td>2</td><td>Hello / Acknowledge</td><td>双方协商缓冲区大小等参数</td><td>端口上不是 OPC UA 服务</td></tr>
+  <tr><td>3</td><td>GetEndpoints（可选）</td><td>用 None 通道询问 PLC 支持哪些策略，并拿到 PLC 证书</td><td>—</td></tr>
+  <tr><td>4</td><td><b>OpenSecureChannel</b></td><td>用双方证书的公钥/私钥协商出临时的<b>会话密钥</b>，此后的数据都用它签名/加密</td><td>策略不被支持、<b>客户端证书不受信任</b>、证书过期</td></tr>
+  <tr><td>5</td><td>CreateSession</td><td>创建会话，PLC 检查客户端证书中的 ApplicationUri</td><td><b>ApplicationUri 不一致</b>、会话数已满</td></tr>
+  <tr><td>6</td><td>ActivateSession</td><td>提交用户身份（匿名/用户名密码）。密码会用 PLC 公钥再加密一次</td><td>用户名密码错误、PLC 不允许该登录方式</td></tr>
+</table>
+<div class="note"><b>为什么要先 GetEndpoints：</b>加密需要对方的公钥，也就是 PLC 证书。如果你没有手动提供 PLC 证书，asyncua 会自动先用 None 通道向 PLC 要来。所以即使 PLC 只开放了加密端点，"发现端点"这一步通常仍然允许不加密。</div>
+
+<!-- ===================== 6 ===================== -->
+<h2 id="ops">6. 操作手册（一步一步）</h2>
+<p>下面的示例假设：</p>
+<ul>
+  <li>PLC 地址：<code>opc.tcp://192.168.1.36:4840</code>。练习时可换成模拟 PLC 的地址 <code>opc.tcp://127.0.0.1:4840/freeopcua/server/</code>。</li>
+  <li>安全配置：<code>Basic256Sha256</code> + <code>SignAndEncrypt</code></li>
+  <li>所有文件都放在项目目录下，证书放在 <code>certs/</code> 子目录</li>
+</ul>
+
+<!-- 第1步 -->
+<h3 id="s1">第 1 步　安装环境</h3>
+<pre><code><span class="c"># 1) 进入项目目录</span>
+cd plc_test
+
+<span class="c"># 2) 创建并激活虚拟环境（隔离依赖，避免污染系统 Python）</span>
+python3 -m venv .venv
+source .venv/bin/activate          <span class="c"># Windows 用: .venv\Scripts\activate</span>
+
+<span class="c"># 3) 安装 asyncua（会自动安装加密库 cryptography）</span>
+pip install asyncua
+
+<span class="c"># 4) 验证安装成功：打印版本号</span>
+python -c "import importlib.metadata as m; print(m.version('asyncua'))"</code></pre>
+
+<!-- 第2步 -->
+<h3 id="s2">第 2 步　查看 PLC 支持哪些安全策略（端点）</h3>
+<p>连接之前，先问问 PLC："你开放了哪些安全策略？支持哪些登录方式？"<b>这一步不需要证书，也不需要密码。</b></p>
+<p class="file">step1_endpoints.py</p>
+<pre><code><span class="k">import</span> asyncio                       <span class="c"># Python 自带的异步库，asyncua 基于它</span>
+<span class="k">from</span> asyncua <span class="k">import</span> Client           <span class="c"># OPC UA 客户端类</span>
+
+URL = <span class="s">"opc.tcp://192.168.1.36:4840"</span>  <span class="c"># PLC 的 OPC UA 地址，改成你自己的</span>
+
+<span class="k">async def</span> <span class="f">main</span>():
+    client = Client(url=URL)
+    <span class="c"># connect_and_get_server_endpoints():</span>
+    <span class="c">#   临时建立一个不加密的连接 → 询问端点列表 → 自动断开</span>
+    endpoints = <span class="k">await</span> client.connect_and_get_server_endpoints()
+
+    <span class="k">for</span> i, ep <span class="k">in</span> enumerate(endpoints, 1):
+        <span class="c"># SecurityPolicyUri 形如 http://opcfoundation.org/UA/SecurityPolicy#Basic256Sha256</span>
+        <span class="c"># 取 # 后面的部分就是策略名</span>
+        policy = ep.SecurityPolicyUri.split(<span class="s">"#"</span>)[-1]
+        mode = ep.SecurityMode.name                         <span class="c"># None_ / Sign / SignAndEncrypt</span>
+        tokens = [t.TokenType.name <span class="k">for</span> t <span class="k">in</span> ep.UserIdentityTokens]  <span class="c"># 支持的登录方式</span>
+        print(f<span class="s">"{i}. {ep.EndpointUrl}"</span>)
+        print(f<span class="s">"   安全策略={policy}  安全模式={mode}  登录方式={tokens}"</span>)
+
+asyncio.run(main())                    <span class="c"># 运行异步主函数</span></code></pre>
+<p>在模拟 PLC 上的实际输出：</p>
+<pre><code>1. opc.tcp://127.0.0.1:4840/freeopcua/server/
+   安全策略=None  安全模式=None_  登录方式=['Anonymous', 'Certificate', 'UserName']
+2. opc.tcp://127.0.0.1:4840/freeopcua/server/
+   安全策略=Basic256Sha256  安全模式=Sign  登录方式=['Anonymous', 'Certificate', 'UserName']
+3. opc.tcp://127.0.0.1:4840/freeopcua/server/
+   安全策略=Basic256Sha256  安全模式=SignAndEncrypt  登录方式=['Anonymous', 'Certificate', 'UserName']</code></pre>
+<p>怎么读这个结果：</p>
+<ul>
+  <li>你要用的"策略 + 模式"组合<b>必须出现在列表里</b>。例如列表里只有 <code>Basic256Sha256/SignAndEncrypt</code>，你就不能用 <code>Sign</code>。</li>
+  <li><code>None_</code> 是 Python 的写法（<code>None</code> 是 Python 关键字，所以多了个下划线），意思就是 None。</li>
+  <li>登录方式：<code>Anonymous</code> 表示匿名，<code>UserName</code> 表示用户名密码，<code>Certificate</code> 表示用户证书。</li>
+  <li>如果 <code>EndpointUrl</code> 和你填的地址不一样（比如带了路径），后面就用它显示的地址。</li>
+</ul>
+
+<!-- 第3步 -->
+<h3 id="s3">第 3 步　生成客户端证书和私钥</h3>
+<p>有两种方法，任选其一。</p>
+
+<h4>方法 A：用本项目工具（最简单）</h4>
+<pre><code>python opcua_tester.py cert            <span class="c"># 生成证书并显示信息（含指纹）</span>
+python opcua_tester.py cert --pem      <span class="c"># 另外导出 PEM 格式，给需要 .pem 的 PLC</span></code></pre>
+
+<h4>方法 B：自己写 Python 代码生成</h4>
+<p class="file">step2_gen_cert.py</p>
+<pre><code><span class="k">import</span> asyncio
+<span class="k">import</span> socket                                   <span class="c"># 用来获取本机主机名</span>
+<span class="k">from</span> pathlib <span class="k">import</span> Path
+<span class="k">from</span> asyncua.crypto.cert_gen <span class="k">import</span> setup_self_signed_certificate  <span class="c"># asyncua 自带的证书生成工具</span>
+<span class="k">from</span> cryptography.x509.oid <span class="k">import</span> ExtendedKeyUsageOID              <span class="c"># 证书用途常量</span>
+
+<span class="c"># ★ 应用 URI：你的程序的"唯一名字"，格式一般是 urn:主机名:公司:程序名</span>
+<span class="c">#   它会被写进证书。之后连接时 client.application_uri 必须和它一字不差！</span>
+APP_URI = <span class="s">"urn:my-pc:opcua:client"</span>
+
+<span class="k">async def</span> <span class="f">main</span>():
+    Path(<span class="s">"certs"</span>).mkdir(exist_ok=<span class="k">True</span>)               <span class="c"># 创建 certs 目录（已存在则跳过）</span>
+    <span class="k">await</span> setup_self_signed_certificate(
+        key_file=Path(<span class="s">"certs/client_key.pem"</span>),       <span class="c"># 私钥文件（PEM 格式）—— 要保密！</span>
+        cert_file=Path(<span class="s">"certs/client_cert.der"</span>),     <span class="c"># 证书文件（DER 格式）—— 要导入 PLC</span>
+        app_uri=APP_URI,                              <span class="c"># 写入证书 SAN 的 ApplicationUri</span>
+        host_name=socket.gethostname(),               <span class="c"># 写入证书 SAN 的主机名</span>
+        cert_use=[ExtendedKeyUsageOID.CLIENT_AUTH],   <span class="c"># 声明这是"客户端"证书</span>
+        subject_attrs={                               <span class="c"># 证书主题信息，可按需修改</span>
+            <span class="s">"countryName"</span>: <span class="s">"CN"</span>,                     <span class="c"># 国家代码，必须是 2 个字母</span>
+            <span class="s">"organizationName"</span>: <span class="s">"MyCompany"</span>,          <span class="c"># 公司名</span>
+        },
+    )
+    print(<span class="s">"证书已生成: certs/client_cert.der, 私钥: certs/client_key.pem"</span>)
+
+asyncio.run(main())</code></pre>
+<div class="note"><b>这个函数的特点：</b><code>setup_self_signed_certificate</code> 只在文件<b>不存在</b>，或者证书失效（比如过期）时才会生成，否则直接复用。所以它可以放在每次连接前调用，不会每次都换证书。它生成的证书有效期固定为 1 年。需要更长的有效期，可以用本项目的 <code>cert --days 3650</code>。</div>
+<div class="warn"><b>证书一旦换了，PLC 端就要重新信任。</b>所以不要随意删除 <code>certs/</code> 目录。</div>
+
+<!-- 第4步 -->
+<h3 id="s4">第 4 步　在 PLC 端信任客户端证书</h3>
+<p>这是<b>最容易被忘记</b>的一步。PLC 默认不认识你的证书，第一次连接会被拒绝，常见报错是 <code>BadCertificateUntrusted</code> 或 <code>BadSecurityChecksFailed</code>。</p>
+<p>大多数 PLC 支持两种信任方式：</p>
+<ol class="steps">
+  <li><b>先连一次，再去 PLC 上点"信任"</b>：第一次连接失败后，PLC 会把你的证书放进"被拒绝 / 隔离"列表。到 PLC 的证书管理界面，把它移到"受信任"列表，然后重新连接。</li>
+  <li><b>提前导入</b>：把 <code>certs/client_cert.der</code>（或 <code>.pem</code>）复制到工程电脑，导入 PLC 的受信任客户端列表。</li>
+</ol>
+<p>各品牌的大致位置（不同版本的菜单名称可能略有差异）：</p>
+<table>
+  <tr><th>PLC</th><th>操作位置</th></tr>
+  <tr><td>西门子 S7-1500 / S7-1200（TIA Portal）</td><td>PLC 属性 → OPC UA → 服务器 → 安全：勾选需要的安全策略，在"受信任的客户端"中导入客户端证书。调试时也可以勾选"运行期间自动接受客户端证书"。之后需要<b>重新下载</b>到 PLC</td></tr>
+  <tr><td>CODESYS</td><td>视图 → 安全屏幕 → "设备"页，在 Quarantined（隔离）中找到你的证书，拖到 Trusted（受信任）</td></tr>
+  <tr><td>倍福 TwinCAT OPC UA Server</td><td>服务器的 PKI 证书目录下，把 <code>rejected</code> 文件夹里的客户端证书移到 <code>trusted</code> 文件夹（或用配置工具操作）</td></tr>
+  <tr><td>本项目模拟 PLC</td><td>不校验客户端证书，自动接受，无需操作</td></tr>
+</table>
+<div class="tip"><b>核对指纹：</b>在 PLC 上点信任之前，用 <code>python opcua_tester.py cert</code> 查看本机证书的 SHA1 指纹，和 PLC 界面上显示的指纹对比，一致才是你的证书。</div>
+<div class="warn"><b>用户名密码登录的额外要求：</b>很多 PLC 要求先在 PLC 端创建用户（西门子在"用户管理"中配置），并给这个用户分配 OPC UA 访问权限。</div>
+
+<!-- 第5步 -->
+<h3 id="s5">第 5 步　方法一：用"安全字符串"配置（一行搞定）</h3>
+<p><code>set_security_string()</code> 用一个逗号分隔的字符串描述全部安全参数，格式是：</p>
+<pre><code>策略,模式,客户端证书路径,客户端私钥路径[,服务器证书路径]</code></pre>
+<table>
+  <tr><th>位置</th><th>可选值</th><th>说明</th></tr>
+  <tr><td>策略</td><td><code>Basic256Sha256</code> / <code>Aes128Sha256RsaOaep</code> / <code>Aes256Sha256RsaPss</code></td><td>注意大小写，不能写 <code>None</code>（不加密就干脆别调用这个方法）</td></tr>
+  <tr><td>模式</td><td><code>Sign</code> / <code>SignAndEncrypt</code></td><td></td></tr>
+  <tr><td>证书 / 私钥</td><td>文件路径，<code>.der</code> 或 <code>.pem</code></td><td>私钥有密码时写成 <code>路径::密码</code></td></tr>
+  <tr><td>服务器证书</td><td>文件路径（可省略）</td><td>省略时 asyncua 会自动向 PLC 获取</td></tr>
+</table>
+<p class="file">step3b_string.py</p>
+<pre><code><span class="k">import</span> asyncio
+<span class="k">from</span> asyncua <span class="k">import</span> Client
+
+URL = <span class="s">"opc.tcp://192.168.1.36:4840"</span>
+
+<span class="k">async def</span> <span class="f">main</span>():
+    client = Client(url=URL)
+
+    <span class="c"># ★ 必须和证书里的 ApplicationUri 完全一致（第 3 步里的 APP_URI）</span>
+    client.application_uri = <span class="s">"urn:my-pc:opcua:client"</span>
+
+    <span class="c"># ★ 核心：一行配置安全策略。必须在 connect() 之前调用，而且要 await</span>
+    <span class="k">await</span> client.set_security_string(
+        <span class="s">"Basic256Sha256,SignAndEncrypt,certs/client_cert.der,certs/client_key.pem"</span>
+    )
+
+    <span class="c"># async with 会自动 connect()，代码块结束时自动 disconnect()</span>
+    <span class="k">async with</span> client:
+        node = client.get_node(<span class="s">"ns=2;s=Demo.Counter"</span>)   <span class="c"># 按 NodeId 找到变量</span>
+        print(<span class="s">"Counter ="</span>, <span class="k">await</span> node.read_value())       <span class="c"># 读取变量值</span>
+
+asyncio.run(main())</code></pre>
+
+<!-- 第6步 -->
+<h3 id="s6">第 6 步　方法二：用 <code>set_security()</code> 配置（参数更清楚）</h3>
+<p>和方法一效果完全相同，只是把每个参数分开写，IDE 能自动补全，也更不容易写错。</p>
+<p class="file">step3_connect.py</p>
+<pre><code><span class="k">import</span> asyncio
+<span class="k">from</span> asyncua <span class="k">import</span> Client, ua                                       <span class="c"># ua 里有各种常量和数据类型</span>
+<span class="k">from</span> asyncua.crypto.security_policies <span class="k">import</span> SecurityPolicyBasic256Sha256  <span class="c"># 策略类</span>
+
+URL = <span class="s">"opc.tcp://192.168.1.36:4840"</span>
+APP_URI = <span class="s">"urn:my-pc:opcua:client"</span>        <span class="c"># 与证书中的 URI 一致</span>
+
+<span class="k">async def</span> <span class="f">main</span>():
+    client = Client(url=URL, timeout=10)    <span class="c"># timeout: 每个请求最多等 10 秒</span>
+    client.application_uri = APP_URI        <span class="c"># ★ 应用 URI</span>
+    client.name = <span class="s">"My OPC UA Client"</span>         <span class="c"># 在 PLC 会话列表里显示的名字（可选）</span>
+
+    <span class="k">await</span> client.set_security(
+        SecurityPolicyBasic256Sha256,                  <span class="c"># 策略：注意传的是"类"本身，不要加括号</span>
+        certificate=<span class="s">"certs/client_cert.der"</span>,           <span class="c"># 客户端证书</span>
+        private_key=<span class="s">"certs/client_key.pem"</span>,            <span class="c"># 客户端私钥</span>
+        mode=ua.MessageSecurityMode.SignAndEncrypt,    <span class="c"># 模式：Sign 或 SignAndEncrypt</span>
+        <span class="c"># server_certificate="certs/plc_server_cert.der",  # 可选：手动指定 PLC 证书</span>
+        <span class="c"># private_key_password="xxx",                      # 可选：私钥有密码时填写</span>
+    )
+
+    client.set_user(<span class="s">"admin"</span>)                 <span class="c"># 用户名（匿名登录则删掉这两行）</span>
+    client.set_password(<span class="s">"your-password"</span>)     <span class="c"># 密码：建议不要写死，见第 8 步</span>
+
+    <span class="k">async with</span> client:
+        <span class="c"># 打印实际使用的策略，确认真的加密了</span>
+        print(<span class="s">"连接成功, 安全策略:"</span>, client.security_policy.URI.split(<span class="s">"#"</span>)[-1])
+        node = client.get_node(<span class="s">"ns=2;s=Demo.Counter"</span>)
+        print(<span class="s">"Counter ="</span>, <span class="k">await</span> node.read_value())
+
+asyncio.run(main())</code></pre>
+<p>在模拟 PLC 上的实际输出：</p>
+<pre><code>Requested session timeout to be 3600000ms, got 600000ms instead
+连接成功, 安全策略: Basic256Sha256
+Counter = 4</code></pre>
+<div class="note"><b>第一行警告是什么：</b>客户端请求的会话超时是 1 小时，服务器只给了 10 分钟。这只是提示，不影响使用。想消除它，可以在连接前设置 <code>client.session_timeout = 600000</code>（单位毫秒）。</div>
+<p>其他策略对应的类名：</p>
+<table>
+  <tr><th>策略</th><th>导入的类</th></tr>
+  <tr><td>Basic256Sha256</td><td><code>SecurityPolicyBasic256Sha256</code></td></tr>
+  <tr><td>Aes128Sha256RsaOaep</td><td><code>SecurityPolicyAes128Sha256RsaOaep</code></td></tr>
+  <tr><td>Aes256Sha256RsaPss</td><td><code>SecurityPolicyAes256Sha256RsaPss</code></td></tr>
+</table>
+
+<!-- 第7步 -->
+<h3 id="s7">第 7 步　不想写 async？用同步写法</h3>
+<p>如果你还不熟悉 <code>async/await</code>，asyncua 提供了同步包装 <code>asyncua.sync</code>。用法和老的 <code>opcua</code> 库几乎一样：<b>不需要 await，不需要 asyncio.run</b>。</p>
+<p class="file">step4_sync.py</p>
+<pre><code><span class="k">from</span> asyncua.sync <span class="k">import</span> Client           <span class="c"># 注意：从 asyncua.sync 导入</span>
+
+client = Client(<span class="s">"opc.tcp://192.168.1.36:4840"</span>)
+client.application_uri = <span class="s">"urn:my-pc:opcua:client"</span>
+
+<span class="c"># 同步版本：直接调用，不需要 await</span>
+client.set_security_string(
+    <span class="s">"Basic256Sha256,SignAndEncrypt,certs/client_cert.der,certs/client_key.pem"</span>
+)
+
+client.connect()                             <span class="c"># 连接</span>
+<span class="k">try</span>:
+    value = client.get_node(<span class="s">"ns=2;s=Demo.Counter"</span>).read_value()
+    print(<span class="s">"Counter ="</span>, value)
+<span class="k">finally</span>:
+    client.disconnect()                      <span class="c"># 无论成功失败都要断开，释放 PLC 会话</span></code></pre>
+<div class="warn"><b>一定要断开连接：</b>PLC 的会话数量有限（有的只允许几个）。程序异常退出却没断开，会话会一直占着，直到超时为止。所以要像上面这样用 <code>try/finally</code>，或者用 <code>with</code> 语句。</div>
+
+<!-- 第8步 -->
+<h3 id="s8">第 8 步　用户名密码：安全地输入</h3>
+<p>为什么用户名登录必须配合加密：安全策略为 None 时，密码会<b>以明文发出</b>。asyncua 会打印警告 <code>Sending plain-text password</code>，而很多 PLC 会直接拒绝这种登录。开启 <code>SignAndEncrypt</code> 后，密码会先用 PLC 公钥加密再发送。</p>
+<p>不要把密码写死在代码里，可以运行时输入：</p>
+<pre><code><span class="k">import</span> getpass                                         <span class="c"># Python 自带：输入时不显示字符</span>
+
+client.set_user(<span class="s">"admin"</span>)
+client.set_password(getpass.getpass(<span class="s">"请输入 PLC 密码: "</span>))  <span class="c"># 在终端输入，屏幕上看不到</span></code></pre>
+<p>或者从环境变量读取：</p>
+<pre><code><span class="k">import</span> os
+client.set_password(os.environ[<span class="s">"PLC_PASSWORD"</span>])   <span class="c"># 运行前执行: export PLC_PASSWORD='你的密码'</span></code></pre>
+<div class="note"><b>密码里有 <code>$</code> 等特殊符号：</b>在命令行里传密码要用<b>单引号</b>括起来，例如 <code>-p 'abc$123'</code>，否则 shell 会把 <code>$123</code> 当成变量替换掉。用 <code>getpass</code> 输入则完全不用担心这个问题。</div>
+
+<!-- 进阶 -->
+<h3 id="s9">进阶　校验 PLC（服务器）证书，防止被冒充</h3>
+<p>前面的示例中，客户端<b>无条件相信</b>它连上的 PLC。生产环境中，最好只信任已知的 PLC 证书：</p>
+<ol class="steps">
+  <li>获取 PLC 证书：从 PLC 导出，或者在 TIA Portal 证书管理器中导出。</li>
+  <li>把 PLC 证书（<code>.der</code>）放进一个专门的目录，例如 <code>certs/trusted/</code>。</li>
+  <li>按下面的代码开启校验。</li>
+</ol>
+<p class="file">step5_validate.py</p>
+<pre><code><span class="k">import</span> asyncio
+<span class="k">from</span> pathlib <span class="k">import</span> Path
+<span class="k">from</span> asyncua <span class="k">import</span> Client
+<span class="k">from</span> asyncua.crypto.truststore <span class="k">import</span> TrustStore                     <span class="c"># 信任证书仓库</span>
+<span class="k">from</span> asyncua.crypto.validator <span class="k">import</span> CertificateValidator, CertificateValidatorOptions
+
+URL = <span class="s">"opc.tcp://192.168.1.36:4840"</span>
+
+<span class="k">async def</span> <span class="f">main</span>():
+    client = Client(url=URL)
+    client.application_uri = <span class="s">"urn:my-pc:opcua:client"</span>
+
+    <span class="c"># 1) 信任仓库：第一个参数是"受信任证书目录"列表，第二个是"吊销列表(CRL)目录"列表</span>
+    trust_store = TrustStore([Path(<span class="s">"certs/trusted"</span>)], [])
+    <span class="k">await</span> trust_store.load()                       <span class="c"># 读取目录里的所有证书</span>
+
+    <span class="c"># 2) 校验器：TRUSTED_VALIDATION = 检查有效期 + URI + 用途 + 是否受信任 + 是否吊销</span>
+    <span class="c">#            PEER_SERVER        = 对方应该是"服务器"</span>
+    validator = CertificateValidator(
+        options=CertificateValidatorOptions.TRUSTED_VALIDATION
+                | CertificateValidatorOptions.PEER_SERVER,
+        trust_store=trust_store,
+    )
+    client.certificate_validator = validator     <span class="c"># 3) 交给客户端：连接时自动校验</span>
+
+    <span class="k">await</span> client.set_security_string(
+        <span class="s">"Basic256Sha256,SignAndEncrypt,certs/client_cert.der,certs/client_key.pem"</span>
+    )
+    <span class="k">async with</span> client:                            <span class="c"># 证书不受信任时，这里会抛出异常</span>
+        print(<span class="s">"服务器证书校验通过"</span>)
+
+asyncio.run(main())</code></pre>
+<div class="warn"><b>注意：</b><code>certs/trusted/</code> 目录<b>不能是空的</b>。目录为空时 asyncua 2.1.0 会直接报错 <code>ValueError: can't create an empty store</code>，连都不会去连。请先把 PLC 证书放进去。</div>
+
+<!-- ===================== 7 ===================== -->
+<h2 id="errors">7. 常见错误与排查</h2>
+<p>报错时先看错误名（括号里的 <code>BadXxx</code>），再查下表。也可以用 <code>python opcua_tester.py diag</code> 定位卡在哪一步。</p>
+<table>
+  <tr><th>错误</th><th>意思</th><th>怎么解决</th></tr>
+  <tr><td><code>ConnectionRefusedError</code><br><code>TimeoutError</code></td><td>连不上 TCP</td><td>检查 IP、端口、网线；能否 <code>ping</code> 通；PLC 是否启用了 OPC UA 服务器；电脑防火墙</td></tr>
+  <tr><td><code>BadSecurityPolicyRejected</code></td><td>PLC 不支持你选的策略</td><td>用第 2 步查看端点，改成列表里有的组合</td></tr>
+  <tr><td><code>BadCertificateUntrusted</code><br><code>BadSecurityChecksFailed</code></td><td>PLC 不信任你的证书</td><td>按第 4 步在 PLC 端信任客户端证书。西门子改完配置要重新下载</td></tr>
+  <tr><td><code>BadCertificateUriInvalid</code></td><td>证书里的 ApplicationUri 和 <code>client.application_uri</code> 不一致</td><td>改代码让两者一致，或者按正确的 URI 重新生成证书（并重新信任）</td></tr>
+  <tr><td><code>BadCertificateTimeInvalid</code></td><td>证书过期或尚未生效</td><td>检查<b>电脑和 PLC 的系统时间</b>是否正确；必要时重新生成证书</td></tr>
+  <tr><td><code>BadServiceUnsupported</code></td><td>PLC 不接受当前的请求方式，常见于用 None 策略加用户名登录</td><td>改用 <code>Basic256Sha256</code> + <code>SignAndEncrypt</code>；运行 <code>diag</code> 看具体卡在哪一步</td></tr>
+  <tr><td><code>BadIdentityTokenRejected</code><br><code>BadIdentityTokenInvalid</code></td><td>PLC 不允许这种登录方式</td><td>看第 2 步端点列表里的"登录方式"；PLC 端可能关闭了匿名登录</td></tr>
+  <tr><td><code>BadUserAccessDenied</code></td><td>用户名密码错误，或者该用户没有权限</td><td>核对账号密码；在 PLC 用户管理中给该用户分配 OPC UA 权限</td></tr>
+  <tr><td><code>BadTooManySessions</code></td><td>PLC 会话数满了</td><td>关闭其他客户端；等旧会话超时；以后记得断开连接</td></tr>
+  <tr><td><code>BadNodeIdUnknown</code></td><td>连接成功了，但变量地址写错</td><td>用 <code>browse</code> 命令浏览，复制正确的 NodeId</td></tr>
+  <tr><td><code>Sending plain-text password</code>（警告）</td><td>在 None 策略下发送了明文密码</td><td>开启加密策略</td></tr>
+</table>
+<div class="tip"><b>万能排查顺序：</b>① 能 ping 通吗 → ② 第 2 步能列出端点吗 → ③ 选的组合在列表里吗 → ④ PLC 信任证书了吗 → ⑤ URI 一致吗 → ⑥ 时间对吗 → ⑦ 用户名密码和权限对吗。</div>
+
+<!-- ===================== 8 ===================== -->
+<h2 id="checklist">8. 连接前检查清单</h2>
+<ul class="checklist">
+  <li>PLC 已启用 OPC UA 服务器，知道 IP 和端口（默认 4840）</li>
+  <li>PLC 端已勾选 <code>Basic256Sha256</code>（或你要用的策略）并下载到 PLC</li>
+  <li>第 2 步能列出端点，且有 <code>Basic256Sha256 / SignAndEncrypt</code></li>
+  <li>已生成 <code>certs/client_cert.der</code> 和 <code>certs/client_key.pem</code></li>
+  <li>代码里的 <code>client.application_uri</code> 和证书 URI 完全一致</li>
+  <li>PLC 端已信任客户端证书（核对过指纹）</li>
+  <li>电脑和 PLC 的系统时间都正确</li>
+  <li>如用用户名登录：PLC 端已创建用户并分配 OPC UA 权限</li>
+  <li>私钥没有提交到 Git、没有发给别人</li>
+  <li>程序结束时会断开连接（<code>async with</code> 或 <code>try/finally</code>）</li>
+</ul>
+
+<!-- ===================== 9 ===================== -->
+<h2 id="tool">9. 本项目工具对照</h2>
+<p>本项目的 <code>opcua_tester.py</code> 已经把上面的步骤都封装好了。配置写在 <code>config.yaml</code> 的 <code>security</code> 段：</p>
+<p class="file">config.yaml（节选）</p>
+<pre><code><span class="k">connection</span>:
+  <span class="k">endpoint</span>: <span class="s">"opc.tcp://192.168.1.36:4840"</span>
+  <span class="k">application_uri</span>: <span class="s">"urn:plc-test:opcua:client"</span>  <span class="c"># 写进证书的 URI，改了要 cert --new</span>
+
+<span class="k">security</span>:
+  <span class="k">policy</span>: <span class="s">"Basic256Sha256"</span>            <span class="c"># 安全策略</span>
+  <span class="k">mode</span>: <span class="s">"SignAndEncrypt"</span>              <span class="c"># 安全模式</span>
+  <span class="k">certificate</span>: <span class="s">"certs/client_cert.der"</span> <span class="c"># 客户端证书</span>
+  <span class="k">private_key</span>: <span class="s">"certs/client_key.pem"</span>  <span class="c"># 客户端私钥</span>
+  <span class="k">auto_generate_cert</span>: <span class="k">true</span>           <span class="c"># 证书不存在时自动生成</span>
+  <span class="k">server_certificate</span>: <span class="s">""</span>             <span class="c"># 可选：PLC 证书</span></code></pre>
+<table>
+  <tr><th>手册步骤</th><th>对应命令</th></tr>
+  <tr><td>第 2 步 查看端点</td><td><code>python opcua_tester.py info</code></td></tr>
+  <tr><td>第 3 步 生成证书</td><td><code>python opcua_tester.py cert</code>（加 <code>--new</code> 重新生成，加 <code>--pem</code> 导出 PEM）</td></tr>
+  <tr><td>第 5 章 逐步诊断连接</td><td><code>python opcua_tester.py -u admin diag</code></td></tr>
+  <tr><td>临时不加密</td><td><code>python opcua_tester.py --policy None read</code></td></tr>
+  <tr><td>只签名</td><td><code>python opcua_tester.py --mode Sign read</code></td></tr>
+  <tr><td>第 8 步 交互输入密码</td><td>只写 <code>-u admin</code> 不写 <code>-p</code>，程序会提示输入</td></tr>
+</table>
+
+<!-- ===================== 附录 ===================== -->
+<h2 id="glossary">附录　术语表</h2>
+<table>
+  <tr><th>术语</th><th>解释</th></tr>
+  <tr><td>OPC UA</td><td>工业设备之间通信的国际标准协议，PLC、SCADA、MES 都在用</td></tr>
+  <tr><td>端点 Endpoint</td><td>"地址 + 安全策略 + 安全模式 + 登录方式"的一个组合。一个 PLC 可以有多个端点</td></tr>
+  <tr><td>安全策略 Security Policy</td><td>使用哪套加密/签名算法，如 Basic256Sha256</td></tr>
+  <tr><td>安全模式 Security Mode</td><td>保护等级：None / Sign / SignAndEncrypt</td></tr>
+  <tr><td>安全通道 Secure Channel</td><td>客户端和服务器之间建立的加密"隧道"</td></tr>
+  <tr><td>会话 Session</td><td>在安全通道上建立的一次登录，绑定用户身份</td></tr>
+  <tr><td>证书 Certificate (X.509)</td><td>程序的"身份证"，包含公钥和身份信息</td></tr>
+  <tr><td>私钥 Private Key</td><td>与证书配对的秘密钥匙，必须保密</td></tr>
+  <tr><td>自签名证书</td><td>自己给自己签发的证书，需要对方手工信任</td></tr>
+  <tr><td>ApplicationUri</td><td>程序的唯一标识，必须同时出现在证书和客户端配置中，且完全一致</td></tr>
+  <tr><td>指纹 Thumbprint</td><td>证书的摘要值，用来核对两张证书是否相同</td></tr>
+  <tr><td>DER / PEM</td><td>证书的两种文件编码：二进制 / 文本</td></tr>
+  <tr><td>NodeId</td><td>变量在 OPC UA 中的地址，如 <code>ns=3;s="DB1"."Speed"</code></td></tr>
+</table>
+
+<footer>
+  本手册配套项目：plc_test · 示例代码在 asyncua 2.1.0 + 本项目模拟 PLC 上验证通过 · 真实 PLC 的菜单位置以各厂商文档为准
+</footer>
+</main>
+</div>
+</body>
+</html>

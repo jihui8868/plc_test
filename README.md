@@ -10,6 +10,7 @@
 | `config.yaml` | 配置文件（地址、安全、账号、浏览/订阅参数、节点别名） |
 | `sim_server.py` | 本地模拟 PLC 服务器，无硬件时测试用 |
 | `requirements.txt` | 依赖 |
+| `docs/opcua_security_guide.html` | 安全策略原理与手工配置手册（面向新手，用浏览器打开） |
 
 ## 安装
 
