@@ -16,8 +16,12 @@ import argparse
 import asyncio
 import logging
 import math
+import socket
+from pathlib import Path
 
 from asyncua import Server, ua
+from asyncua.crypto.cert_gen import setup_self_signed_certificate
+from cryptography.x509.oid import ExtendedKeyUsageOID
 
 
 async def main(endpoint: str) -> None:
@@ -25,7 +29,22 @@ async def main(endpoint: str) -> None:
     await server.init()
     server.set_endpoint(endpoint)
     server.set_server_name("Simulated PLC")
-    server.set_security_policy([ua.SecurityPolicyType.NoSecurity])
+    server.set_security_policy([
+        ua.SecurityPolicyType.NoSecurity,
+        ua.SecurityPolicyType.Basic256Sha256_Sign,
+        ua.SecurityPolicyType.Basic256Sha256_SignAndEncrypt,
+    ])
+    # 服务器证书, 不存在则自动生成
+    cert_dir = Path(__file__).parent / "certs"
+    cert_dir.mkdir(exist_ok=True)
+    srv_cert, srv_key = cert_dir / "sim_server_cert.der", cert_dir / "sim_server_key.pem"
+    await setup_self_signed_certificate(
+        srv_key, srv_cert, "urn:freeopcua:python:server", socket.gethostname(),
+        [ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH],
+        {"commonName": "Simulated PLC"},
+    )
+    await server.load_certificate(str(srv_cert))
+    await server.load_private_key(str(srv_key))
 
     idx = await server.register_namespace("urn:plc-test:simulated-plc")
     plc = await server.nodes.objects.add_object(ua.NodeId("Demo", idx), ua.QualifiedName("Demo", idx))

@@ -12,12 +12,14 @@ connection:
 
 security:
   # 安全策略: None / Basic256Sha256 / Aes128Sha256RsaOaep / Aes256Sha256RsaPss
-  policy: "None"
-  # 消息安全模式: None / Sign / SignAndEncrypt
-  mode: "None"
-  # 使用加密时需要客户端证书和私钥(PEM/DER), 并需在 PLC 端信任该证书
-  certificate: ""
-  private_key: ""
+  policy: "Basic256Sha256"
+  # 消息安全模式: Sign / SignAndEncrypt (policy 为 None 时必须为 None)
+  mode: "SignAndEncrypt"
+  # 客户端证书(DER)和私钥(PEM); 文件不存在时自动生成自签名证书
+  # 首次连接前需在 PLC 端把该证书设为受信任 (如 TIA Portal / CODESYS 证书管理)
+  certificate: "certs/client_cert.der"
+  private_key: "certs/client_key.pem"
+  auto_generate_cert: true
   server_certificate: ""   # 可选, 服务器证书
 
 auth:

@@ -67,6 +67,20 @@ python opcua_tester.py shell
 
 示例：`python opcua_tester.py -e opc.tcp://192.168.0.1:4840 -u admin browse`
 
+### 安全策略与证书
+
+默认使用 **Basic256Sha256 + SignAndEncrypt**（加密连接，用户名密码不会明文传输）。
+
+- 首次运行时如果 `certs/client_cert.der` / `certs/client_key.pem` 不存在，会自动生成自签名客户端证书
+  （ApplicationUri 与 `connection.application_uri` 一致）。`certs/` 已加入 `.gitignore`。
+- **首次连接 PLC 前需要在 PLC 端信任该证书**，否则会报 `BadCertificateUntrusted` / `BadSecurityChecksFailed`：
+  - 西门子 TIA Portal：PLC 属性 → OPC UA → 服务器 → 安全 → 受信任的客户端（或启用"自动接受客户端证书"后下载）
+  - CODESYS：设备 → 安全屏幕 → 将被隔离 (Quarantined) 的证书移到受信任 (Trusted)
+  - 大多数 PLC 首次被拒绝后会把证书放进"被拒绝/隔离"列表，在 PLC 端点一下信任即可，再连接一次
+- 临时用不加密：`--policy None`（模式自动变为 None）；只签名不加密：`--mode Sign`
+- 使用已有证书：配置 `security.certificate` / `security.private_key`，或用 `--cert` / `--key`
+- 用 `info` 命令可以查看 PLC 实际开放了哪些 安全策略/模式 组合
+
 ### 密码输入
 
 - 指定了用户名（`-u` 或 `auth.username`）但没有密码时，程序会提示 `请输入用户 xxx 的密码:`，输入内容不回显。
@@ -86,7 +100,6 @@ python opcua_tester.py shell
 - **西门子 S7-1500**：需在 TIA Portal 中启用 OPC UA 服务器；变量需勾选"可从 HMI/OPC UA 访问"；
   DB 变量 NodeId 形如 `ns=3;s="DB_Name"."Var"`（命令行里注意引号转义，写在 config 别名里最省事）。
   写入时程序只发送 Value，不带时间戳（S7 不接受带时间戳的写入）。
-- **加密连接**：将 `security.policy/mode` 设为如 `Basic256Sha256` / `SignAndEncrypt`，配置客户端证书与私钥，并在 PLC 端信任该证书。
 - 写入时数据类型需与 PLC 变量一致（如 `Int16` 对应 S7 的 `Int`，`Float` 对应 `Real`），默认自动识别，必要时用 `-t` 指定。
 
 ## 退出码

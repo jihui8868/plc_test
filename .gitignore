@@ -8,3 +8,6 @@ wheels/
 
 # Virtual environments
 .venv
+
+# OPC UA 证书与私钥 (自动生成, 不要提交)
+certs/

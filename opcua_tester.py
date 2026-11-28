@@ -44,10 +44,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "application_uri": "urn:plc-test:opcua:client",
     },
     "security": {
-        "policy": "None",
-        "mode": "None",
-        "certificate": "",
-        "private_key": "",
+        "policy": "Basic256Sha256",
+        "mode": "SignAndEncrypt",
+        "certificate": "certs/client_cert.der",
+        "private_key": "certs/client_key.pem",
+        "auto_generate_cert": True,
         "server_certificate": "",
     },
     "auth": {"username": "", "password": ""},
@@ -99,6 +100,11 @@ def apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
         cfg["auth"]["password"] = args.password
     if args.policy:
         cfg["security"]["policy"] = args.policy
+        if not args.mode:  # 未指定模式时随策略自动调整
+            if args.policy == "None":
+                cfg["security"]["mode"] = "None"
+            elif cfg["security"].get("mode") in (None, "", "None"):
+                cfg["security"]["mode"] = "SignAndEncrypt"
     if args.mode:
         cfg["security"]["mode"] = args.mode
     if args.cert:
@@ -131,6 +137,61 @@ def prompt_password(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
         except (EOFError, KeyboardInterrupt):
             print()
             raise SystemExit(130)
+
+
+# --------------------------------------------------------------------------- #
+# 安全 / 证书
+# --------------------------------------------------------------------------- #
+SECURITY_POLICIES = ("None", "Basic128Rsa15", "Basic256", "Basic256Sha256",
+                     "Aes128Sha256RsaOaep", "Aes256Sha256RsaPss")
+SECURITY_MODES = ("None", "Sign", "SignAndEncrypt")
+
+
+async def ensure_client_certificate(cfg: Dict[str, Any]) -> None:
+    """证书/私钥不存在时自动生成自签名证书 (ApplicationUri 写入 SAN, 与客户端一致)."""
+    import socket
+
+    from asyncua.crypto.cert_gen import setup_self_signed_certificate
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+
+    sec = cfg["security"]
+    cert = Path(sec.get("certificate") or "certs/client_cert.der")
+    key = Path(sec.get("private_key") or "certs/client_key.pem")
+    sec["certificate"], sec["private_key"] = str(cert), str(key)
+    if cert.is_file() and key.is_file():
+        return
+    if not sec.get("auto_generate_cert", True):
+        raise SystemExit(f"客户端证书或私钥不存在: {cert} / {key}")
+    cert.parent.mkdir(parents=True, exist_ok=True)
+    key.parent.mkdir(parents=True, exist_ok=True)
+    host = socket.gethostname()
+    await setup_self_signed_certificate(
+        key, cert, cfg["connection"]["application_uri"], host,
+        [ExtendedKeyUsageOID.CLIENT_AUTH],
+        {"commonName": "PLC OPC UA Tester", "organizationName": "plc-test", "countryName": "CN"},
+    )
+    log.warning("已生成自签名客户端证书 %s (私钥 %s), 首次连接需在 PLC 端信任该证书", cert, key)
+
+
+async def apply_security(client: Client, cfg: Dict[str, Any]) -> str:
+    """按配置设置客户端安全策略, 返回描述字符串."""
+    sec = cfg["security"]
+    policy, mode = sec.get("policy") or "None", sec.get("mode") or "None"
+    if policy not in SECURITY_POLICIES:
+        raise SystemExit(f"不支持的安全策略 {policy}, 可选: {', '.join(SECURITY_POLICIES)}")
+    if mode not in SECURITY_MODES:
+        raise SystemExit(f"不支持的安全模式 {mode}, 可选: {', '.join(SECURITY_MODES)}")
+    if (policy == "None") != (mode == "None"):
+        raise SystemExit(f"安全策略与模式不匹配: policy={policy}, mode={mode} "
+                         "(None 策略只能搭配 None 模式, 反之亦然)")
+    if policy == "None":
+        return "None/None"
+    await ensure_client_certificate(cfg)
+    sec_str = f"{policy},{mode},{sec['certificate']},{sec['private_key']}"
+    if sec.get("server_certificate"):
+        sec_str += f",{sec['server_certificate']}"
+    await client.set_security_string(sec_str)
+    return f"{policy}/{mode}"
 
 
 # --------------------------------------------------------------------------- #
@@ -229,17 +290,9 @@ class OpcUaTester:
 
     # ---------------- 连接 ----------------
     async def connect(self) -> None:
-        sec = self.cfg["security"]
-        policy, mode = sec.get("policy", "None"), sec.get("mode", "None")
-        if policy != "None" and mode != "None":
-            if not sec.get("certificate") or not sec.get("private_key"):
-                raise SystemExit("启用安全策略时必须配置 security.certificate 和 security.private_key")
-            sec_str = f"{policy},{mode},{sec['certificate']},{sec['private_key']}"
-            if sec.get("server_certificate"):
-                sec_str += f",{sec['server_certificate']}"
-            await self.client.set_security_string(sec_str)
-        log.info("正在连接 %s (安全策略=%s, 模式=%s, 用户=%s)",
-                 self.cfg["connection"]["endpoint"], policy, mode,
+        sec_desc = await apply_security(self.client, self.cfg)
+        log.info("正在连接 %s (安全=%s, 用户=%s)",
+                 self.cfg["connection"]["endpoint"], sec_desc,
                  self.cfg["auth"].get("username") or "匿名")
         await self.client.connect()
         log.info("连接成功")
@@ -284,7 +337,7 @@ class OpcUaTester:
 
     async def diagnose(self) -> None:
         """逐步执行连接流程, 定位失败在哪一步."""
-        conn, sec, auth = self.cfg["connection"], self.cfg["security"], self.cfg["auth"]
+        conn, auth = self.cfg["connection"], self.cfg["auth"]
         url = conn["endpoint"]
 
         def step(n: int, name: str, ok: bool, msg: str = "") -> None:
@@ -332,9 +385,8 @@ class OpcUaTester:
                 c.set_user(user)
                 c.set_password(pwd)
             try:
-                if sec.get("policy", "None") != "None" and sec.get("certificate"):
-                    s = f"{sec['policy']},{sec['mode']},{sec['certificate']},{sec['private_key']}"
-                    await c.set_security_string(s)
+                sec_desc = await apply_security(c, self.cfg)
+                label = f"{label}, {sec_desc}"
                 await c.connect_socket()
                 await c.send_hello()
                 await c.open_secure_channel()
@@ -705,6 +757,11 @@ def main() -> None:
         code = 3
     except ua.UaError as e:
         log.error("OPC UA 错误: %s", e)
+        name = type(e).__name__
+        if "Certificate" in name or "SecurityChecks" in name or "SecurityPolicyRejected" in name:
+            log.error("提示: 请在 PLC 端将客户端证书 %s 设为受信任, 或确认 PLC 已启用 %s/%s 端点 "
+                      "(可用 info 命令查看)", cfg["security"]["certificate"],
+                      cfg["security"]["policy"], cfg["security"]["mode"])
         code = 4
     sys.exit(code)
 
