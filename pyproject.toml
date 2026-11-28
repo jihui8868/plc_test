@@ -1,0 +1,10 @@
+[project]
+name = "plc-test"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "asyncua>=2.1.0",
+    "pyyaml>=6.0.4",
+]

@@ -1,0 +1,86 @@
+# OPC UA PLC 测试工具
+
+基于 [asyncua](https://github.com/FreeOpcUa/opcua-asyncio) 的 Python OPC UA 客户端测试程序，支持 **浏览 / 读 / 写 / 订阅**，参数可通过 `config.yaml` 或命令行配置。
+
+## 文件
+
+| 文件 | 说明 |
+|---|---|
+| `opcua_tester.py` | 测试程序主体 |
+| `config.yaml` | 配置文件（地址、安全、账号、浏览/订阅参数、节点别名） |
+| `sim_server.py` | 本地模拟 PLC 服务器，无硬件时测试用 |
+| `requirements.txt` | 依赖 |
+
+## 安装
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## 快速体验（模拟 PLC）
+
+```bash
+python sim_server.py            # 终端 1
+python opcua_tester.py read     # 终端 2：读取 config.yaml 中所有别名节点
+```
+
+## 用法
+
+```bash
+# 查看服务器端点与支持的安全策略/认证方式（不登录）
+python opcua_tester.py info
+# 服务器状态 & 命名空间列表
+python opcua_tester.py status
+
+# 浏览
+python opcua_tester.py browse                                   # 从 config 的 browse.root 开始
+python opcua_tester.py browse -r "ns=3;s=DataBlocksGlobal" -d 4 # 西门子 S7-1500 DB
+python opcua_tester.py browse --vars-only --no-values
+
+# 读（支持别名 / NodeId / 浏览路径，可一次读多个）
+python opcua_tester.py read counter "ns=2;s=Demo.Temperature" /Objects/2:Demo/2:Name
+python opcua_tester.py read -v            # 显示状态、读写权限、时间戳
+
+# 写（自动按变量当前数据类型转换）
+python opcua_tester.py write setpoint 42.5
+python opcua_tester.py write running true
+python opcua_tester.py write array "[1,2,3,4,5]"
+python opcua_tester.py write "ns=3;s=\"DB1\".\"Speed\"" 100 -t Int16   # 强制类型
+
+# 订阅
+python opcua_tester.py sub counter temperature -i 200 -t 10   # 200ms 间隔，持续 10 秒
+python opcua_tester.py sub                                     # 订阅所有别名，Ctrl+C 结束
+
+# 交互模式（一个会话内连续操作）
+python opcua_tester.py shell
+```
+
+### 全局参数（覆盖配置文件）
+
+```
+-c/--config 配置文件     -e/--endpoint 服务器地址   -u/--user  -p/--password
+--policy 安全策略        --mode 安全模式            --cert --key 证书/私钥
+--timeout 超时秒数       --log-level DEBUG/INFO/...
+```
+
+示例：`python opcua_tester.py -e opc.tcp://192.168.0.1:4840 -u admin -p 123456 browse`
+
+## 节点标识写法
+
+- **别名**：`config.yaml` 中 `nodes:` 下定义的名字，如 `counter`
+- **NodeId**：`ns=2;s=Demo.Counter`、`ns=3;i=1001`、`i=85`
+- **浏览路径**：以 `/` 开头，如 `/Objects/2:Demo/2:Counter`
+
+## 常见 PLC 注意事项
+
+- **西门子 S7-1500**：需在 TIA Portal 中启用 OPC UA 服务器；变量需勾选"可从 HMI/OPC UA 访问"；
+  DB 变量 NodeId 形如 `ns=3;s="DB_Name"."Var"`（命令行里注意引号转义，写在 config 别名里最省事）。
+  写入时程序只发送 Value，不带时间戳（S7 不接受带时间戳的写入）。
+- **加密连接**：将 `security.policy/mode` 设为如 `Basic256Sha256` / `SignAndEncrypt`，配置客户端证书与私钥，并在 PLC 端信任该证书。
+- 写入时数据类型需与 PLC 变量一致（如 `Int16` 对应 S7 的 `Int`，`Float` 对应 `Real`），默认自动识别，必要时用 `-t` 指定。
+
+## 退出码
+
+`0` 成功，`1` 读/写失败，`2` 参数错误，`3` 连接失败，`4` OPC UA 协议错误。

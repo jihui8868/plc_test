@@ -1,0 +1,607 @@
+#!/usr/bin/env python3
+"""
+OPC UA PLC 测试工具
+
+功能:
+  browse     浏览 PLC 地址空间中的节点/变量
+  read       读取一个或多个变量
+  write      写入变量 (自动按变量数据类型转换)
+  subscribe  订阅变量值变化
+  info       查看服务器端点与安全策略
+  shell      交互模式, 一个会话内连续执行上述命令
+
+示例:
+  python opcua_tester.py browse --root "ns=3;s=DataBlocksGlobal" --depth 4
+  python opcua_tester.py read counter "ns=2;s=Demo.Temperature"
+  python opcua_tester.py write setpoint 42.5
+  python opcua_tester.py write array "[1,2,3]"
+  python opcua_tester.py subscribe counter temperature --interval 200 --duration 10
+  python opcua_tester.py -c my_plc.yaml -e opc.tcp://192.168.0.1:4840 shell
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import shlex
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import yaml
+from asyncua import Client, Node, ua
+
+log = logging.getLogger("opcua_tester")
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "connection": {
+        "endpoint": "opc.tcp://127.0.0.1:4840",
+        "timeout": 10,
+        "session_timeout": 60000,
+        "application_uri": "urn:plc-test:opcua:client",
+    },
+    "security": {
+        "policy": "None",
+        "mode": "None",
+        "certificate": "",
+        "private_key": "",
+        "server_certificate": "",
+    },
+    "auth": {"username": "", "password": ""},
+    "browse": {"root": "i=85", "max_depth": 3, "show_values": True, "variables_only": False},
+    "subscription": {
+        "publishing_interval": 500,
+        "sampling_interval": 100,
+        "queue_size": 10,
+        "duration": 0,
+    },
+    "nodes": {},
+    "logging": {"level": "INFO"},
+}
+
+
+# --------------------------------------------------------------------------- #
+# 配置
+# --------------------------------------------------------------------------- #
+def deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    result = dict(base)
+    for k, v in (override or {}).items():
+        if isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = deep_merge(result[k], v)
+        else:
+            result[k] = v
+    return result
+
+
+def load_config(path: Optional[str]) -> Dict[str, Any]:
+    cfg = DEFAULT_CONFIG
+    if path:
+        p = Path(path)
+        if p.exists():
+            with p.open("r", encoding="utf-8") as f:
+                cfg = deep_merge(cfg, yaml.safe_load(f) or {})
+        elif path != "config.yaml":
+            raise SystemExit(f"配置文件不存在: {path}")
+    return cfg
+
+
+def apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
+    if args.endpoint:
+        cfg["connection"]["endpoint"] = args.endpoint
+    if args.timeout is not None:
+        cfg["connection"]["timeout"] = args.timeout
+    if args.user is not None:
+        cfg["auth"]["username"] = args.user
+    if args.password is not None:
+        cfg["auth"]["password"] = args.password
+    if args.policy:
+        cfg["security"]["policy"] = args.policy
+    if args.mode:
+        cfg["security"]["mode"] = args.mode
+    if args.cert:
+        cfg["security"]["certificate"] = args.cert
+    if args.key:
+        cfg["security"]["private_key"] = args.key
+    if args.log_level:
+        cfg["logging"]["level"] = args.log_level
+
+
+# --------------------------------------------------------------------------- #
+# 工具函数
+# --------------------------------------------------------------------------- #
+def fmt_value(v: Any, limit: int = 80) -> str:
+    if isinstance(v, (bytes, bytearray)):
+        s = v.hex(" ")
+    elif isinstance(v, datetime):
+        s = v.isoformat(sep=" ", timespec="milliseconds")
+    else:
+        s = repr(v) if isinstance(v, str) else str(v)
+    return s if len(s) <= limit else s[: limit - 3] + "..."
+
+
+def convert_value(text: str, vtype: ua.VariantType, is_array: bool) -> Any:
+    """把命令行输入的字符串转换成目标变量类型的 Python 值."""
+    if is_array:
+        try:
+            items = json.loads(text)
+        except json.JSONDecodeError:
+            items = [x.strip() for x in text.strip("[]").split(",") if x.strip()]
+        if not isinstance(items, list):
+            items = [items]
+        return [convert_scalar(str(i) if not isinstance(i, str) else i, vtype) for i in items]
+    return convert_scalar(text, vtype)
+
+
+def convert_scalar(text: str, vtype: ua.VariantType) -> Any:
+    VT = ua.VariantType
+    if vtype == VT.Boolean:
+        t = text.strip().lower()
+        if t in ("1", "true", "on", "yes", "y", "t"):
+            return True
+        if t in ("0", "false", "off", "no", "n", "f"):
+            return False
+        raise ValueError(f"无法转换为 Boolean: {text}")
+    if vtype in (VT.SByte, VT.Byte, VT.Int16, VT.UInt16, VT.Int32, VT.UInt32, VT.Int64, VT.UInt64):
+        return int(text, 0)
+    if vtype in (VT.Float, VT.Double):
+        return float(text)
+    if vtype in (VT.String, VT.XmlElement):
+        return text
+    if vtype == VT.ByteString:
+        return bytes.fromhex(text.replace(" ", ""))
+    if vtype == VT.DateTime:
+        return datetime.fromisoformat(text)
+    if vtype == VT.LocalizedText:
+        return ua.LocalizedText(text)
+    if vtype == VT.NodeId:
+        return ua.NodeId.from_string(text)
+    if vtype == VT.QualifiedName:
+        return ua.QualifiedName.from_string(text)
+    raise ValueError(f"暂不支持写入的数据类型: {vtype.name}")
+
+
+# --------------------------------------------------------------------------- #
+# 核心类
+# --------------------------------------------------------------------------- #
+class SubHandler:
+    """订阅回调."""
+
+    def __init__(self, names: Dict[str, str]):
+        self.names = names
+        self.count = 0
+
+    def datachange_notification(self, node: Node, val: Any, data: Any) -> None:
+        self.count += 1
+        dv = data.monitored_item.Value
+        ts = dv.SourceTimestamp or dv.ServerTimestamp or datetime.now()
+        if ts.tzinfo is not None:
+            ts = ts.astimezone()  # 转为本地时间
+        status = dv.StatusCode.name if dv.StatusCode else "Good"
+        name = self.names.get(node.nodeid.to_string(), node.nodeid.to_string())
+        print(f"[{ts.strftime('%H:%M:%S.%f')[:-3]}] {name:<35} = {fmt_value(val):<30} ({status})")
+
+    def status_change_notification(self, status: Any) -> None:
+        print(f"[订阅状态变化] {status}")
+
+
+class OpcUaTester:
+    def __init__(self, cfg: Dict[str, Any]):
+        self.cfg = cfg
+        conn = cfg["connection"]
+        self.client = Client(url=conn["endpoint"], timeout=conn["timeout"])
+        self.client.session_timeout = conn["session_timeout"]
+        self.client.application_uri = conn["application_uri"]
+        self.client.name = "PLC OPC UA Tester"
+
+        auth = cfg["auth"]
+        if auth.get("username"):
+            self.client.set_user(auth["username"])
+            self.client.set_password(auth.get("password") or "")
+
+        self.aliases: Dict[str, str] = {k: str(v) for k, v in (cfg.get("nodes") or {}).items()}
+
+    # ---------------- 连接 ----------------
+    async def connect(self) -> None:
+        sec = self.cfg["security"]
+        policy, mode = sec.get("policy", "None"), sec.get("mode", "None")
+        if policy != "None" and mode != "None":
+            if not sec.get("certificate") or not sec.get("private_key"):
+                raise SystemExit("启用安全策略时必须配置 security.certificate 和 security.private_key")
+            sec_str = f"{policy},{mode},{sec['certificate']},{sec['private_key']}"
+            if sec.get("server_certificate"):
+                sec_str += f",{sec['server_certificate']}"
+            await self.client.set_security_string(sec_str)
+        log.info("正在连接 %s (安全策略=%s, 模式=%s, 用户=%s)",
+                 self.cfg["connection"]["endpoint"], policy, mode,
+                 self.cfg["auth"].get("username") or "匿名")
+        await self.client.connect()
+        log.info("连接成功")
+
+    async def disconnect(self) -> None:
+        try:
+            await self.client.disconnect()
+            log.info("已断开连接")
+        except Exception as e:  # noqa: BLE001
+            log.debug("断开连接异常: %s", e)
+
+    async def __aenter__(self) -> "OpcUaTester":
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.disconnect()
+
+    # ---------------- 节点解析 ----------------
+    async def resolve_async(self, ident: str) -> Node:
+        """支持: 别名 / NodeId 字符串 (ns=2;s=xxx, i=85) / 浏览路径 (/Objects/2:Demo/2:Counter)."""
+        ident = self.aliases.get(ident, ident)
+        if ident.startswith("/"):
+            parts = [p for p in ident.split("/") if p]
+            root = self.client.nodes.root
+            return await root.get_child(parts)
+        return self.client.get_node(ident)
+
+    # ---------------- 服务器信息 ----------------
+    async def info(self) -> None:
+        endpoints = await self._get_endpoints()
+        print(f"\n服务器端点 ({len(endpoints)}):")
+        for ep in endpoints:
+            tokens = ", ".join(t.TokenType.name for t in ep.UserIdentityTokens)
+            print(f"  - {ep.EndpointUrl}")
+            print(f"      安全策略: {ep.SecurityPolicyUri.split('#')[-1]}  模式: {ep.SecurityMode.name}")
+            print(f"      认证方式: {tokens}")
+
+    async def _get_endpoints(self) -> List[Any]:
+        tmp = Client(url=self.cfg["connection"]["endpoint"], timeout=self.cfg["connection"]["timeout"])
+        return await tmp.connect_and_get_server_endpoints()
+
+    async def server_status(self) -> None:
+        ns = await self.client.get_namespace_array()
+        state = await self.client.get_node(ua.ObjectIds.Server_ServerStatus_State).read_value()
+        cur = await self.client.get_node(ua.ObjectIds.Server_ServerStatus_CurrentTime).read_value()
+        try:
+            state = ua.ServerState(state).name
+        except ValueError:
+            pass
+        if isinstance(cur, datetime) and cur.tzinfo is not None:
+            cur = cur.astimezone()
+        print(f"\n服务器状态: {state}   当前时间: {cur}")
+        print("命名空间:")
+        for i, uri in enumerate(ns):
+            print(f"  ns={i}: {uri}")
+
+    # ---------------- 浏览 ----------------
+    async def browse(self, root: Optional[str] = None, depth: Optional[int] = None,
+                     show_values: Optional[bool] = None, variables_only: Optional[bool] = None) -> int:
+        bcfg = self.cfg["browse"]
+        root = root or bcfg["root"]
+        depth = bcfg["max_depth"] if depth is None else depth
+        show_values = bcfg["show_values"] if show_values is None else show_values
+        variables_only = bcfg["variables_only"] if variables_only is None else variables_only
+
+        node = await self.resolve_async(root)
+        name = (await node.read_browse_name()).to_string()
+        print(f"\n浏览: {name} ({node.nodeid.to_string()})  深度={depth}\n")
+        counter = {"vars": 0, "nodes": 0}
+        await self._browse_rec(node, 0, depth, show_values, variables_only, counter)
+        print(f"\n共 {counter['nodes']} 个节点, 其中变量 {counter['vars']} 个")
+        return counter["vars"]
+
+    async def _browse_rec(self, node: Node, level: int, max_depth: int,
+                          show_values: bool, variables_only: bool, counter: Dict[str, int]) -> None:
+        if level >= max_depth:
+            return
+        try:
+            children = await node.get_children()
+        except Exception as e:  # noqa: BLE001
+            print("  " * level + f"  <无法浏览: {e}>")
+            return
+        for child in children:
+            counter["nodes"] += 1
+            try:
+                ncls = await child.read_node_class()
+                bname = (await child.read_browse_name()).to_string()
+            except Exception as e:  # noqa: BLE001
+                print("  " * level + f"├─ {child.nodeid.to_string()} <读取失败: {e}>")
+                continue
+            indent = "  " * level
+            nid = child.nodeid.to_string()
+            if ncls == ua.NodeClass.Variable:
+                counter["vars"] += 1
+                extra = ""
+                try:
+                    vt = await child.read_data_type_as_variant_type()
+                    extra = f" [{vt.name}]"
+                except Exception:  # noqa: BLE001
+                    pass
+                if show_values:
+                    try:
+                        val = await child.read_value()
+                        extra += f" = {fmt_value(val, 50)}"
+                    except Exception as e:  # noqa: BLE001
+                        extra += f" = <{type(e).__name__}>"
+                print(f"{indent}├─ (V) {bname:<30} {nid}{extra}")
+            elif not variables_only:
+                tag = {ua.NodeClass.Object: "O", ua.NodeClass.Method: "M"}.get(ncls, ncls.name[:1])
+                print(f"{indent}├─ ({tag}) {bname:<30} {nid}")
+            if ncls in (ua.NodeClass.Object, ua.NodeClass.Variable):
+                await self._browse_rec(child, level + 1, max_depth, show_values, variables_only, counter)
+
+    # ---------------- 读 ----------------
+    async def read(self, idents: List[str], verbose: bool = False) -> Dict[str, Any]:
+        nodes = [await self.resolve_async(i) for i in idents]
+        results: Dict[str, Any] = {}
+        # 批量读取 Value 属性
+        dvs = await self.client.read_attributes(nodes, ua.AttributeIds.Value)
+        print()
+        for ident, node, dv in zip(idents, nodes, dvs):
+            label = ident if ident in self.aliases else node.nodeid.to_string()
+            if not dv.StatusCode.is_good():
+                print(f"{label:<35} ERROR {dv.StatusCode.name}")
+                results[ident] = None
+                continue
+            val = dv.Value.Value
+            results[ident] = val
+            vt = dv.Value.VariantType.name if dv.Value else "?"
+            line = f"{label:<35} = {fmt_value(val):<30} [{vt}]"
+            if verbose:
+                ts = dv.SourceTimestamp or dv.ServerTimestamp
+                acc = await node.read_attribute(ua.AttributeIds.UserAccessLevel)
+                lvl = acc.Value.Value or 0
+                rw = ("R" if lvl & 1 else "-") + ("W" if lvl & 2 else "-")
+                line += f"  status={dv.StatusCode.name} access={rw} ts={ts}"
+            print(line)
+        return results
+
+    # ---------------- 写 ----------------
+    async def write(self, ident: str, text: str, vtype_name: Optional[str] = None) -> bool:
+        node = await self.resolve_async(ident)
+        label = ident if ident in self.aliases else node.nodeid.to_string()
+        if vtype_name:
+            vtype = ua.VariantType[vtype_name]
+            is_array = text.strip().startswith("[")
+        else:
+            # 读取当前值以确定类型与是否为数组
+            dv = await node.read_data_value()
+            vtype = dv.Value.VariantType
+            is_array = isinstance(dv.Value.Value, list)
+            if vtype == ua.VariantType.Null:
+                vtype = await node.read_data_type_as_variant_type()
+        value = convert_value(text, vtype, is_array)
+        old = await node.read_value()
+        # 只写 Value, 不带时间戳 (西门子等 PLC 不接受带时间戳的写入)
+        dv = ua.DataValue(ua.Variant(value, vtype))
+        try:
+            await node.write_attribute(ua.AttributeIds.Value, dv)
+        except ua.UaStatusCodeError as e:
+            print(f"写入失败 {label}: {e}")
+            return False
+        new = await node.read_value()
+        print(f"写入成功 {label} [{vtype.name}]: {fmt_value(old)} -> {fmt_value(new)}")
+        return True
+
+    # ---------------- 订阅 ----------------
+    async def subscribe(self, idents: List[str], interval: Optional[int] = None,
+                        duration: Optional[float] = None) -> int:
+        scfg = self.cfg["subscription"]
+        interval = interval or scfg["publishing_interval"]
+        duration = scfg["duration"] if duration is None else duration
+
+        nodes = [await self.resolve_async(i) for i in idents]
+        names = {n.nodeid.to_string(): (i if i in self.aliases else n.nodeid.to_string())
+                 for i, n in zip(idents, nodes)}
+        handler = SubHandler(names)
+        sub = await self.client.create_subscription(interval, handler)
+        await sub.subscribe_data_change(
+            nodes,
+            queuesize=scfg["queue_size"],
+            sampling_interval=scfg["sampling_interval"],
+        )
+        dur_txt = f"{duration}s" if duration else "直到 Ctrl+C"
+        print(f"\n已订阅 {len(nodes)} 个变量, 发布间隔 {interval}ms, 持续 {dur_txt}\n")
+        try:
+            if duration:
+                await asyncio.sleep(duration)
+            else:
+                while True:
+                    await asyncio.sleep(1)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            pass
+        finally:
+            try:
+                await sub.delete()
+            except Exception:  # noqa: BLE001
+                pass
+            print(f"\n订阅结束, 共收到 {handler.count} 次数据变化通知")
+        return handler.count
+
+    # ---------------- 交互模式 ----------------
+    async def shell(self) -> None:
+        help_txt = (
+            "命令:\n"
+            "  browse [root] [depth]        浏览节点\n"
+            "  read <node> [node ...]       读取变量 (read -v 显示详情)\n"
+            "  write <node> <value> [type]  写入变量, type 可选如 Int16/Float/Boolean\n"
+            "  sub <node> [node ...] [-t 秒] 订阅变量 (Ctrl+C 结束)\n"
+            "  alias                        列出节点别名\n"
+            "  status                       服务器状态与命名空间\n"
+            "  help / quit\n"
+        )
+        print(help_txt)
+        loop = asyncio.get_event_loop()
+        while True:
+            try:
+                line = await loop.run_in_executor(None, input, "opcua> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            try:
+                parts = shlex.split(line)
+            except ValueError as e:
+                print(f"解析错误: {e}")
+                continue
+            if not parts:
+                continue
+            cmd, rest = parts[0].lower(), parts[1:]
+            try:
+                if cmd in ("quit", "exit", "q"):
+                    break
+                elif cmd in ("help", "h", "?"):
+                    print(help_txt)
+                elif cmd == "browse":
+                    root = rest[0] if rest else None
+                    depth = int(rest[1]) if len(rest) > 1 else None
+                    await self.browse(root, depth)
+                elif cmd == "read":
+                    verbose = "-v" in rest
+                    targets = [r for r in rest if r != "-v"]
+                    if not targets:
+                        print("用法: read <node> [node ...]")
+                        continue
+                    await self.read(targets, verbose)
+                elif cmd == "write":
+                    if len(rest) < 2:
+                        print("用法: write <node> <value> [type]")
+                        continue
+                    await self.write(rest[0], rest[1], rest[2] if len(rest) > 2 else None)
+                elif cmd in ("sub", "subscribe"):
+                    dur: Optional[float] = None
+                    if "-t" in rest:
+                        i = rest.index("-t")
+                        dur = float(rest[i + 1])
+                        rest = rest[:i] + rest[i + 2:]
+                    if not rest:
+                        print("用法: sub <node> [node ...] [-t 秒]")
+                        continue
+                    task = asyncio.ensure_future(self.subscribe(rest, duration=dur))
+                    try:
+                        await asyncio.shield(task)
+                    except (KeyboardInterrupt, asyncio.CancelledError):
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+                elif cmd == "alias":
+                    for k, v in self.aliases.items():
+                        print(f"  {k:<20} {v}")
+                elif cmd == "status":
+                    await self.server_status()
+                else:
+                    print(f"未知命令: {cmd}, 输入 help 查看帮助")
+            except KeyboardInterrupt:
+                print("\n已中断")
+            except Exception as e:  # noqa: BLE001
+                print(f"错误: {type(e).__name__}: {e}")
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="OPC UA PLC 测试工具 (浏览 / 读 / 写 / 订阅)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("示例:")[1] if __doc__ else None,
+    )
+    p.add_argument("-c", "--config", default="config.yaml", help="配置文件路径 (默认 config.yaml)")
+    p.add_argument("-e", "--endpoint", help="OPC UA 服务器地址, 如 opc.tcp://192.168.0.1:4840")
+    p.add_argument("-u", "--user", help="用户名")
+    p.add_argument("-p", "--password", help="密码")
+    p.add_argument("--policy", help="安全策略, 如 None / Basic256Sha256")
+    p.add_argument("--mode", help="安全模式: None / Sign / SignAndEncrypt")
+    p.add_argument("--cert", help="客户端证书路径")
+    p.add_argument("--key", help="客户端私钥路径")
+    p.add_argument("--timeout", type=float, help="请求超时(秒)")
+    p.add_argument("--log-level", help="日志级别 DEBUG/INFO/WARNING/ERROR")
+
+    sp = p.add_subparsers(dest="command", required=True)
+
+    b = sp.add_parser("browse", help="浏览节点")
+    b.add_argument("--root", "-r", help="起始节点 (NodeId/别名/浏览路径)")
+    b.add_argument("--depth", "-d", type=int, help="递归深度")
+    b.add_argument("--no-values", action="store_true", help="不显示变量值")
+    b.add_argument("--vars-only", action="store_true", help="只显示变量节点")
+
+    r = sp.add_parser("read", help="读取变量")
+    r.add_argument("nodes", nargs="*", help="NodeId 或别名, 缺省读取配置中所有别名")
+    r.add_argument("-v", "--verbose", action="store_true", help="显示状态/访问权限/时间戳")
+
+    w = sp.add_parser("write", help="写入变量")
+    w.add_argument("node", help="NodeId 或别名")
+    w.add_argument("value", help="要写入的值, 数组用 JSON 格式如 [1,2,3]")
+    w.add_argument("--type", "-t", dest="vtype",
+                   help="强制指定数据类型 (Boolean/Int16/Int32/Float/Double/String ...)")
+
+    s = sp.add_parser("subscribe", aliases=["sub"], help="订阅变量变化")
+    s.add_argument("nodes", nargs="*", help="NodeId 或别名, 缺省订阅配置中所有别名")
+    s.add_argument("--interval", "-i", type=int, help="发布间隔(毫秒)")
+    s.add_argument("--duration", "-t", type=float, help="持续时间(秒), 0=直到 Ctrl+C")
+
+    sp.add_parser("info", help="查看服务器端点/安全策略 (无需登录)")
+    sp.add_parser("status", help="查看服务器状态与命名空间")
+    sp.add_parser("shell", help="交互模式")
+    return p
+
+
+async def run(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    tester = OpcUaTester(cfg)
+    if args.command == "info":
+        await tester.info()
+        return 0
+
+    async with tester:
+        cmd = args.command
+        if cmd == "browse":
+            await tester.browse(args.root, args.depth,
+                                show_values=False if args.no_values else None,
+                                variables_only=True if args.vars_only else None)
+        elif cmd == "read":
+            nodes = args.nodes or list(tester.aliases)
+            if not nodes:
+                print("请指定要读取的节点, 或在配置文件 nodes 中配置别名")
+                return 2
+            res = await tester.read(nodes, args.verbose)
+            return 0 if all(v is not None for v in res.values()) else 1
+        elif cmd == "write":
+            ok = await tester.write(args.node, args.value, args.vtype)
+            return 0 if ok else 1
+        elif cmd in ("subscribe", "sub"):
+            nodes = args.nodes or list(tester.aliases)
+            if not nodes:
+                print("请指定要订阅的节点, 或在配置文件 nodes 中配置别名")
+                return 2
+            await tester.subscribe(nodes, args.interval, args.duration)
+        elif cmd == "status":
+            await tester.server_status()
+        elif cmd == "shell":
+            await tester.shell()
+    return 0
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    cfg = load_config(args.config)
+    apply_cli_overrides(cfg, args)
+    logging.basicConfig(
+        level=getattr(logging, str(cfg["logging"]["level"]).upper(), logging.INFO),
+        format="%(asctime)s %(levelname)-7s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    # asyncua 内部日志较多, 默认调低
+    if cfg["logging"]["level"].upper() != "DEBUG":
+        logging.getLogger("asyncua").setLevel(logging.WARNING)
+    try:
+        code = asyncio.run(run(args, cfg))
+    except KeyboardInterrupt:
+        code = 130
+    except (OSError, asyncio.TimeoutError) as e:
+        log.error("连接失败: %s: %s", type(e).__name__, e)
+        code = 3
+    except ua.UaError as e:
+        log.error("OPC UA 错误: %s", e)
+        code = 4
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

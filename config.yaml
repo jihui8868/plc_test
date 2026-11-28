@@ -1,0 +1,53 @@
+# OPC UA 测试程序配置文件
+# 命令行参数优先级高于本文件
+
+connection:
+  # PLC 的 OPC UA 服务地址
+  # 西门子 S7-1500 示例: opc.tcp://192.168.0.1:4840
+  # 倍福 TwinCAT 示例:   opc.tcp://192.168.0.10:4840
+  endpoint: "opc.tcp://127.0.0.1:4840/freeopcua/server/"
+  timeout: 10              # 请求超时(秒)
+  session_timeout: 60000   # 会话超时(毫秒)
+  application_uri: "urn:plc-test:opcua:client"
+
+security:
+  # 安全策略: None / Basic256Sha256 / Aes128Sha256RsaOaep / Aes256Sha256RsaPss
+  policy: "None"
+  # 消息安全模式: None / Sign / SignAndEncrypt
+  mode: "None"
+  # 使用加密时需要客户端证书和私钥(PEM/DER), 并需在 PLC 端信任该证书
+  certificate: ""
+  private_key: ""
+  server_certificate: ""   # 可选, 服务器证书
+
+auth:
+  # 留空表示匿名登录
+  username: ""
+  password: ""
+
+browse:
+  # 浏览起始节点, 默认 Objects 文件夹 (i=85)
+  # 西门子 S7-1500 PLC 变量通常在: ns=3;s=DataBlocksGlobal
+  root: "i=85"
+  max_depth: 3             # 最大递归深度
+  show_values: true        # 浏览时是否显示变量当前值
+  variables_only: false    # 只列出变量节点
+
+subscription:
+  publishing_interval: 500 # 发布间隔(毫秒)
+  sampling_interval: 100   # 采样间隔(毫秒)
+  queue_size: 10
+  duration: 0              # 订阅持续时间(秒), 0 表示直到 Ctrl+C
+
+# 常用节点别名, 命令行中可直接使用别名代替 NodeId
+# 西门子示例: 'ns=3;s="DB_Test"."Speed"'
+nodes:
+  counter: "ns=2;s=Demo.Counter"
+  temperature: "ns=2;s=Demo.Temperature"
+  setpoint: "ns=2;s=Demo.Setpoint"
+  running: "ns=2;s=Demo.Running"
+  name: "ns=2;s=Demo.Name"
+  array: "ns=2;s=Demo.Array"
+
+logging:
+  level: "INFO"            # DEBUG / INFO / WARNING / ERROR
