@@ -65,7 +65,15 @@ python opcua_tester.py shell
 --timeout 超时秒数       --log-level DEBUG/INFO/...
 ```
 
-示例：`python opcua_tester.py -e opc.tcp://192.168.0.1:4840 -u admin -p 123456 browse`
+示例：`python opcua_tester.py -e opc.tcp://192.168.0.1:4840 -u admin browse`
+
+### 密码输入
+
+- 指定了用户名（`-u` 或 `auth.username`）但没有密码时，程序会提示 `请输入用户 xxx 的密码:`，输入内容不回显。
+  这种方式不需要转义 `$` 等特殊字符，密码也不会留在 shell 历史里，**推荐使用**。
+- `-P/--ask-password`：强制交互输入，忽略配置文件中的密码；没有用户名时会先提示输入用户名。
+- 在非交互环境（脚本/CI）中需要密码时会直接报错退出，此时请用 `-p '密码'`（单引号）或配置文件提供。
+- `info` 命令不登录，不会提示输入密码。
 
 ## 节点标识写法
 

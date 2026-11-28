@@ -21,6 +21,7 @@ OPC UA PLC 测试工具
 from __future__ import annotations
 
 import argparse
+import getpass
 import asyncio
 import json
 import logging
@@ -106,6 +107,30 @@ def apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
         cfg["security"]["private_key"] = args.key
     if args.log_level:
         cfg["logging"]["level"] = args.log_level
+
+
+def prompt_password(cfg: Dict[str, Any], args: argparse.Namespace) -> None:
+    """配置了用户名但没有密码 (或指定 -P) 时, 交互输入密码, 输入内容不回显."""
+    if args.command == "info":  # 不登录, 无需密码
+        return
+    auth = cfg["auth"]
+    user = auth.get("username")
+    if args.ask_password and not user:
+        try:
+            user = input("用户名: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            raise SystemExit(130)
+        auth["username"] = user
+    if not user:
+        return
+    if args.ask_password or not auth.get("password"):
+        if not sys.stdin.isatty():
+            raise SystemExit("需要输入密码, 但当前不是交互式终端; 请用 -p 或配置文件提供密码")
+        try:
+            auth["password"] = getpass.getpass(f"请输入用户 {user} 的密码: ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(130)
 
 
 # --------------------------------------------------------------------------- #
@@ -256,6 +281,80 @@ class OpcUaTester:
     async def _get_endpoints(self) -> List[Any]:
         tmp = Client(url=self.cfg["connection"]["endpoint"], timeout=self.cfg["connection"]["timeout"])
         return await tmp.connect_and_get_server_endpoints()
+
+    async def diagnose(self) -> None:
+        """逐步执行连接流程, 定位失败在哪一步."""
+        conn, sec, auth = self.cfg["connection"], self.cfg["security"], self.cfg["auth"]
+        url = conn["endpoint"]
+
+        def step(n: int, name: str, ok: bool, msg: str = "") -> None:
+            print(f"  [{n}] {name:<28} {'OK ' if ok else 'FAIL'} {msg}")
+
+        print(f"\n诊断 {url}\n")
+        # 1~3: 不建立会话, 获取端点
+        c = Client(url=url, timeout=conn["timeout"])
+        n = 0
+        try:
+            n = 1
+            await c.connect_socket()
+            step(1, "TCP 连接", True)
+            n = 2
+            await c.send_hello()
+            step(2, "Hello/Acknowledge", True)
+            n = 3
+            await c.open_secure_channel()
+            step(3, "OpenSecureChannel (None)", True)
+            n = 4
+            eps = await c.get_endpoints()
+            step(4, "GetEndpoints", True, f"共 {len(eps)} 个端点")
+            for ep in eps:
+                toks = ", ".join(t.TokenType.name for t in ep.UserIdentityTokens)
+                print(f"        - {ep.EndpointUrl}  {ep.SecurityPolicyUri.split('#')[-1]}/"
+                      f"{ep.SecurityMode.name}  认证: {toks}")
+            await c.close_secure_channel()
+        except Exception as e:  # noqa: BLE001
+            names = {1: "TCP 连接", 2: "Hello/Acknowledge", 3: "OpenSecureChannel (None)", 4: "GetEndpoints"}
+            step(n, names[n], False, f"{type(e).__name__}: {e}")
+            c.disconnect_socket()
+            print("\n  -> 在建立会话前就失败了, 检查: IP/端口、PLC 是否启用 OPC UA 服务器、"
+                  "端点 URL 路径、是否需要非 None 的安全策略")
+            return
+        c.disconnect_socket()
+
+        # 5~6: 用当前配置的安全策略 + 匿名/用户名分别尝试建立会话
+        attempts = [("匿名", None, None)]
+        if auth.get("username"):
+            attempts.append((f"用户名 {auth['username']}", auth["username"], auth.get("password") or ""))
+        for label, user, pwd in attempts:
+            c = Client(url=url, timeout=conn["timeout"])
+            c.application_uri = conn["application_uri"]
+            if user:
+                c.set_user(user)
+                c.set_password(pwd)
+            try:
+                if sec.get("policy", "None") != "None" and sec.get("certificate"):
+                    s = f"{sec['policy']},{sec['mode']},{sec['certificate']},{sec['private_key']}"
+                    await c.set_security_string(s)
+                await c.connect_socket()
+                await c.send_hello()
+                await c.open_secure_channel()
+                try:
+                    await c.create_session()
+                    step(5, f"CreateSession ({label})", True)
+                except Exception as e:  # noqa: BLE001
+                    step(5, f"CreateSession ({label})", False, f"{type(e).__name__}: {e}")
+                    continue
+                try:
+                    await c.activate_session(username=user, password=pwd, certificate=c.user_certificate)
+                    step(6, f"ActivateSession ({label})", True)
+                    await c.close_session()
+                except Exception as e:  # noqa: BLE001
+                    step(6, f"ActivateSession ({label})", False, f"{type(e).__name__}: {e}")
+            except Exception as e:  # noqa: BLE001
+                step(5, f"建立安全通道 ({label})", False, f"{type(e).__name__}: {e}")
+            finally:
+                c.disconnect_socket()
+        print()
 
     async def server_status(self) -> None:
         ns = await self.client.get_namespace_array()
@@ -506,7 +605,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-c", "--config", default="config.yaml", help="配置文件路径 (默认 config.yaml)")
     p.add_argument("-e", "--endpoint", help="OPC UA 服务器地址, 如 opc.tcp://192.168.0.1:4840")
     p.add_argument("-u", "--user", help="用户名")
-    p.add_argument("-p", "--password", help="密码")
+    p.add_argument("-p", "--password", help="密码 (不建议; 省略时会提示交互输入)")
+    p.add_argument("-P", "--ask-password", action="store_true",
+                   help="强制交互输入密码 (忽略配置文件中的密码)")
     p.add_argument("--policy", help="安全策略, 如 None / Basic256Sha256")
     p.add_argument("--mode", help="安全模式: None / Sign / SignAndEncrypt")
     p.add_argument("--cert", help="客户端证书路径")
@@ -538,6 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--duration", "-t", type=float, help="持续时间(秒), 0=直到 Ctrl+C")
 
     sp.add_parser("info", help="查看服务器端点/安全策略 (无需登录)")
+    sp.add_parser("diagnose", aliases=["diag"], help="逐步诊断连接问题")
     sp.add_parser("status", help="查看服务器状态与命名空间")
     sp.add_parser("shell", help="交互模式")
     return p
@@ -547,6 +649,9 @@ async def run(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     tester = OpcUaTester(cfg)
     if args.command == "info":
         await tester.info()
+        return 0
+    if args.command in ("diagnose", "diag"):
+        await tester.diagnose()
         return 0
 
     async with tester:
@@ -582,6 +687,7 @@ def main() -> None:
     args = build_parser().parse_args()
     cfg = load_config(args.config)
     apply_cli_overrides(cfg, args)
+    prompt_password(cfg, args)
     logging.basicConfig(
         level=getattr(logging, str(cfg["logging"]["level"]).upper(), logging.INFO),
         format="%(asctime)s %(levelname)-7s %(message)s",
